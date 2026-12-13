@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Rust / build output
+target/
+*.so
+*.pyd
+dist/
+
+# Editors
+.idea/
+.DS_Store
