@@ -1,10 +1,18 @@
 # minigrid-rs
 
+[![PyPI](https://img.shields.io/pypi/v/minigrid-rs)](https://pypi.org/project/minigrid-rs/)
+[![Release](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml/badge.svg)](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Rust-accelerated observations for [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 9–17× faster environment step, with byte-identical results.**
 
 MiniGrid is a widely used collection of grid-world environments for reinforcement learning research. It is written in pure Python, and an RL agent needs millions of environment steps, so the speed of a single step matters.
 
 `minigrid-rs` is a drop-in speedup: one function call, same environments, same observations.
+
+```bash
+pip install minigrid-rs
+```
 
 ```python
 import gymnasium as gym
@@ -53,9 +61,17 @@ Speed is worthless if the results change. [`tests/test_parity.py`](tests/test_pa
 - **76 MiniGrid environments × 2 seeds × 2,000 steps: all identical.**
 - The 6 `WFC` environments are skipped when their optional dependency (`minigrid[wfc]`) is not installed.
 
-## Getting started
+## Installation
 
-Requirements: Python ≥ 3.11 and a Rust toolchain ([rustup](https://rustup.rs)).
+```bash
+pip install minigrid-rs
+```
+
+Prebuilt wheels are available for Python ≥ 3.11 on Linux (x86_64, aarch64, glibc and musl), macOS (Intel and Apple Silicon) and Windows (x64). No Rust toolchain needed.
+
+## Development
+
+To build from source, you need Python ≥ 3.11 and a Rust toolchain ([rustup](https://rustup.rs)).
 
 ```bash
 python -m venv .venv
@@ -87,7 +103,7 @@ Reproduce the benchmark, or profile either version:
 - [ ] Targeted parity tests for rare events (unlocking doors, boxes, carrying objects).
 - [ ] Move the whole `step` to Rust for a much larger speedup.
 - [ ] Batched / vectorized environments running many grids at once.
-- [ ] Publish wheels on PyPI.
+- [x] Publish wheels on PyPI.
 
 ## Project layout
 
