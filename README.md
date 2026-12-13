@@ -4,7 +4,7 @@
 [![Release](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml/badge.svg)](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Rust-accelerated observations for [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 9–17× faster environment step, with byte-identical results.**
+**Rust-accelerated observations for [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 9–16× faster environment step, with byte-identical results.**
 
 MiniGrid is a widely used collection of grid-world environments for reinforcement learning research. It is written in pure Python, and an RL agent needs millions of environment steps, so the speed of a single step matters.
 
@@ -30,10 +30,10 @@ Full environment step (random actions, best of 3 runs of 50,000 steps):
 
 | Environment | Python (steps/s) | Rust (steps/s) | Speedup |
 |---|---:|---:|---:|
-| `MiniGrid-Empty-8x8-v0` | 17,748 | 276,812 | **15.6×** |
-| `MiniGrid-DoorKey-8x8-v0` | 15,603 | 263,620 | **16.9×** |
-| `MiniGrid-FourRooms-v0` | 12,949 | 180,608 | **13.9×** |
-| `MiniGrid-MultiRoom-N6-v0` | 13,749 | 128,040 | **9.3×** |
+| `MiniGrid-Empty-8x8-v0` | 17,269 | 262,168 | **15.2×** |
+| `MiniGrid-DoorKey-8x8-v0` | 15,319 | 244,599 | **16.0×** |
+| `MiniGrid-FourRooms-v0` | 12,468 | 175,945 | **14.1×** |
+| `MiniGrid-MultiRoom-N6-v0` | 13,215 | 119,830 | **9.1×** |
 
 *Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1.*
 
@@ -50,7 +50,7 @@ Over 30,000 steps, that meant around **6 million** grid `get`/`set` calls and **
 
 ## How it works
 
-1. **A numeric mirror of the grid.** `accelerate()` keeps an encoded copy of the grid (a `width × height × 3` `uint8` array: object type, color, state). It is built once per episode and kept in sync by hooking `Grid.set`. Door state changes, which don't go through `Grid.set`, only ever affect the cell in front of the agent, so that cell is refreshed on every step.
+1. **A numeric mirror of the grid.** `accelerate()` keeps an encoded copy of the grid (a `width × height × 3` `uint8` array: object type, color, state). It is built once per episode and kept in sync by hooking `Grid.set` on that grid instance. Door state changes, which don't go through `Grid.set`, only ever affect the cell in front of the agent, so that cell is refreshed on every step. The hooks are small module-level classes rather than closures, so accelerated environments can be pickled and deep-copied, and a copy of the grid (`Grid.copy()`) gets its own mirror.
 2. **The view is computed in Rust** ([`src/lib.rs`](src/lib.rs)) directly on that array: slice, rotation, visibility and encoding, reproducing the Python algorithm step by step. This now takes **~0.6 µs** per step, down from ~50 µs.
 3. **The result is returned as a numpy array** through [PyO3](https://pyo3.rs) and [rust-numpy](https://github.com/PyO3/rust-numpy).
 
@@ -58,7 +58,9 @@ Over 30,000 steps, that meant around **6 million** grid `get`/`set` calls and **
 
 Speed is worthless if the results change. [`tests/test_parity.py`](tests/test_parity.py) runs the original and the accelerated environment side by side, with the same seed and the same actions, and compares **every observation byte for byte**, as well as rewards and episode ends.
 
-- **76 MiniGrid environments × 2 seeds × 2,000 steps: all identical.**
+- **All 172 registered environments (76 MiniGrid + 96 BabyAI), 2,000 steps each, run three times:** twice with random actions (2 seeds) and once with a policy that picks up, drops and toggles objects whenever it faces one, so that rare events like unlocking a door with the right key happen often. A separate test checks that this policy really unlocks doors.
+- **The mirror itself is checked against the real grid** every 25 steps and at every episode end, so a desync is caught even when it is outside the agent's view.
+- **Grid copies, pickling and deep copies:** after a `Grid.copy()`, the copy can be modified without touching the original; after a `pickle` or `copy.deepcopy` round trip, both the copy and the original keep matching the reference implementation.
 - The 6 `WFC` environments are skipped when their optional dependency (`minigrid[wfc]`) is not installed.
 
 ## Installation
@@ -94,13 +96,13 @@ Reproduce the benchmark, or profile either version:
 
 ## Limitations
 
-- `accelerate()` patches a single environment instance (`gen_obs` and its grid's `set`). It assumes the environment changes its grid through `Grid.set`, which all built-in MiniGrid environments do. Custom environments that write to `grid.grid` directly would get stale observations.
-- The parity tests use random actions, so rare situations (e.g. unlocking a door with the right key) are covered less often than common ones.
+- `accelerate()` patches a single environment instance (`gen_obs` and its grid's `set`). It assumes the environment changes its grid through `Grid.set`, which all built-in MiniGrid and BabyAI environments do. Custom code that writes to `grid.grid` directly, or changes an object's state anywhere other than the cell in front of the agent (for example opening a door from a script), would get stale observations.
 - Only the observation is accelerated. The rest of the step (game logic, Gymnasium wrappers) is still Python, and is now the bottleneck.
 
 ## Roadmap
 
-- [ ] Targeted parity tests for rare events (unlocking doors, boxes, carrying objects).
+- [x] Targeted parity tests for rare events (unlocking doors, boxes, carrying objects).
+- [x] BabyAI environments, pickling and grid copies.
 - [ ] Move the whole `step` to Rust for a much larger speedup.
 - [ ] Batched / vectorized environments running many grids at once.
 - [x] Publish wheels on PyPI.

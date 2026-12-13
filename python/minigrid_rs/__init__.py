@@ -7,6 +7,10 @@ Usage:
 How it works: we keep an encoded copy (numpy, w × h × 3) of the grid,
 updated on every change, and Rust computes the agent's view from that
 copy instead of walking Python objects.
+
+The objects attached to the environment and its grid are instances of
+module-level classes (not closures), so accelerated environments can be
+pickled and deep-copied, and copies of a grid stay independent.
 """
 
 from __future__ import annotations
@@ -25,25 +29,61 @@ def _encode(obj) -> tuple[int, int, int]:
     return _EMPTY if obj is None else obj.encode()
 
 
-class _GridCache:
-    """Encoded copy of the grid, kept in sync through `Grid.set`."""
+class _SyncedSet:
+    """Replacement for `Grid.set` on one grid: sets the cell, then updates the mirror.
 
-    def __init__(self) -> None:
+    It holds its grid and mirror as attributes, so when the grid is copied
+    (`Grid.copy()` uses deepcopy) or pickled, the copy gets its own grid and
+    mirror instead of writing into the original ones.
+    """
+
+    def __init__(self, grid, enc: np.ndarray) -> None:
+        self.grid = grid
+        self.enc = enc
+
+    def __call__(self, i: int, j: int, v) -> None:
+        type(self.grid).set(self.grid, i, j, v)
+        self.enc[i, j] = _encode(v)
+
+
+class _RustObservation:
+    """Replacement for `MiniGridEnv.gen_obs`, computing the image in Rust."""
+
+    def __init__(self, env: MiniGridEnv) -> None:
+        self.env = env
         self.grid = None
         self.enc: np.ndarray | None = None
 
-    def attach(self, grid) -> None:
+    def _attach(self, grid) -> None:
+        """Build the mirror of a new grid and keep it in sync through `Grid.set`."""
         self.grid = grid
         self.enc = np.ascontiguousarray(grid.encode())
+        grid.set = _SyncedSet(grid, self.enc)  # on this instance only
+
+    def __call__(self) -> dict:
+        env = self.env
+        grid = env.grid
+        if grid is not self.grid:
+            self._attach(grid)  # new grid (after reset) or grid replaced
         enc = self.enc
-        original_set = type(grid).set
 
-        def set_and_sync(i: int, j: int, v) -> None:
-            original_set(grid, i, j, v)
-            enc[i, j] = _encode(v)
+        # Opening or unlocking a door mutates the object without going
+        # through `Grid.set`; it only ever affects the cell in front of the agent.
+        fx, fy = env.front_pos
+        if 0 <= fx < grid.width and 0 <= fy < grid.height:
+            enc[fx, fy] = _encode(grid.grid[fy * grid.width + fx])
 
-        # Replace `set` on this grid instance only (not on the class).
-        grid.set = set_and_sync
+        carrying = env.carrying
+        image = gen_obs_image(
+            enc,
+            int(env.agent_pos[0]),
+            int(env.agent_pos[1]),
+            int(env.agent_dir),
+            env.agent_view_size,
+            env.see_through_walls,
+            carrying.encode() if carrying else None,
+        )
+        return {"image": image, "direction": env.agent_dir, "mission": env.mission}
 
 
 def accelerate(env) -> None:
@@ -51,31 +91,5 @@ def accelerate(env) -> None:
     base = env.unwrapped
     if not isinstance(base, MiniGridEnv):
         raise TypeError("accelerate() expects a MiniGrid environment")
-
-    cache = _GridCache()
-
-    def gen_obs():
-        grid = base.grid
-        if grid is not cache.grid:  # new grid (after reset): resync
-            cache.attach(grid)
-        enc = cache.enc
-
-        # Opening or unlocking a door mutates the object without going
-        # through `Grid.set`; it only ever affects the cell in front of the agent.
-        fx, fy = base.front_pos
-        if 0 <= fx < grid.width and 0 <= fy < grid.height:
-            enc[fx, fy] = _encode(grid.grid[fy * grid.width + fx])
-
-        carrying = base.carrying
-        image = gen_obs_image(
-            enc,
-            int(base.agent_pos[0]),
-            int(base.agent_pos[1]),
-            int(base.agent_dir),
-            base.agent_view_size,
-            base.see_through_walls,
-            carrying.encode() if carrying else None,
-        )
-        return {"image": image, "direction": base.agent_dir, "mission": base.mission}
-
-    base.gen_obs = gen_obs
+    if not isinstance(base.__dict__.get("gen_obs"), _RustObservation):
+        base.gen_obs = _RustObservation(base)
