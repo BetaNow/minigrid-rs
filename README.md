@@ -97,3 +97,7 @@ python/minigrid_rs/__init__.py accelerate(): plugs the Rust code into an env
 tests/test_parity.py           byte-for-byte parity against the original
 bench/bench_minigrid.py        benchmark and profiler
 ```
+
+## License
+
+[MIT](LICENSE)
