@@ -1,4 +1,6 @@
-//! Rust implementation of `MiniGridEnv.gen_obs_grid` + `Grid.encode`.
+//! Rust core of minigrid-rs: the agent's observation (`MiniGridEnv.gen_obs_grid`
+//! + `Grid.encode`), the game logic of `MiniGridEnv.step`, and a batched step
+//! for vector envs.
 //!
 //! Instead of walking Python objects cell by cell, we work directly on the
 //! numeric encoding of the grid: a `width × height × 3` byte array holding

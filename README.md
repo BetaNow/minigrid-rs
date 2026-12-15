@@ -8,7 +8,7 @@
 
 MiniGrid is a widely used collection of grid-world environments for reinforcement learning research. It is written in pure Python, and an RL agent needs millions of environment steps, so the speed of a single step matters.
 
-`minigrid-rs` is a drop-in speedup: one function call, same environments, same observations.
+`minigrid-rs` is a drop-in speedup: one function call, same environments, same observations. For training, `make_vec` steps many environments in a single Rust call.
 
 ```bash
 pip install minigrid-rs
@@ -26,7 +26,7 @@ obs, info = env.reset(seed=0)
 
 ## Results
 
-Full environment step (random actions, best of 3 runs of 50,000 steps):
+One environment, full step (random actions, best of 3 runs of 50,000 steps):
 
 | Environment | Python (steps/s) | Rust (steps/s) | Speedup |
 |---|---:|---:|---:|
@@ -37,7 +37,7 @@ Full environment step (random actions, best of 3 runs of 50,000 steps):
 
 *Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1.*
 
-A step now takes about 1.4 µs in every environment. What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`. The mirror of each new grid is built in a single pass over the occupied cells, which made `reset()` 1.3–2.1× faster than with `Grid.encode()`.
+A step takes about 1.4 µs in every environment. What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`.
 
 ## Many environments at once
 
@@ -71,15 +71,16 @@ Profiling `DoorKey-8x8` showed that **~88% of the step time** was spent in a sin
 - computes which cells are hidden behind walls,
 - then encodes the result into a numpy array.
 
-Over 30,000 steps, that meant around **6 million** grid `get`/`set` calls and **~725,000** temporary `Wall` objects. The game logic itself (moving, opening doors) costs almost nothing.
+Over 30,000 steps, that meant around **6 million** grid `get`/`set` calls and **~725,000** temporary `Wall` objects. The game logic (moving, opening doors) was the next largest cost, so it moved to Rust as well, once the observation was fast.
 
 ## How it works
 
-1. **A numeric mirror of the grid.** `accelerate()` keeps an encoded copy of the grid (a `width × height × 3` `uint8` array: object type, color, state). It is built once per episode and kept in sync by hooking `Grid.set` on that grid instance. Door state changes, which don't go through `Grid.set`, only ever affect the cell in front of the agent, so that cell is refreshed on every step. The hooks are small module-level classes rather than closures, so accelerated environments can be pickled and deep-copied, and a copy of the grid (`Grid.copy()`) gets its own mirror.
-2. **The view is computed in Rust** ([`src/lib.rs`](https://github.com/BetaNow/minigrid-rs/blob/main/src/lib.rs)) directly on that array: slice, rotation, visibility and encoding, reproducing the Python algorithm step by step. This now takes **~0.6 µs** per step, down from ~50 µs.
+1. **A numeric mirror of the grid.** `accelerate()` keeps an encoded copy of the grid (a `width × height × 3` `uint8` array: object type, color, state). It is built once per episode, in a single pass over the occupied cells, and kept in sync by hooking `Grid.set` on that grid instance. Door state changes, which don't go through `Grid.set`, only ever affect the cell in front of the agent, so that cell is refreshed on every step. The hooks are small module-level classes rather than closures, so accelerated environments can be pickled and deep-copied, and a copy of the grid (`Grid.copy()`) gets its own mirror.
+2. **The view is computed in Rust** ([`src/lib.rs`](https://github.com/BetaNow/minigrid-rs/blob/main/src/lib.rs)) directly on that array: slice, rotation, visibility and encoding, reproducing the Python algorithm step by step. This takes **~0.3 µs**, against ~50 µs in Python.
 3. **The game logic of the step runs in Rust too**, in the same call as the observation: turning, moving, reaching the goal or lava, and the actions that have no effect (picking up in front of an empty cell, and so on). Steps that change the grid (picking up or dropping an object, opening a door or a box) still run the original Python code, and so does any grid that holds an object Rust does not know, such as a custom `WorldObj` subclass.
 4. **Environments that override `step` keep their logic.** BabyAI, `KeyCorridor`, `DynamicObstacles` and 10 other families override `step` and call `super().step()`. `accelerate()` gives the environment a generated subclass of its own class, with the Rust step placed just above `MiniGridEnv`, so that `super().step()` reaches it.
-5. **The result is returned as a numpy array** through [PyO3](https://pyo3.rs) and [rust-numpy](https://github.com/PyO3/rust-numpy).
+5. **Vector envs** run the same Rust step for all their envs in one call, and write the observations straight into the batch (see [Many environments at once](#many-environments-at-once)).
+6. **Results are returned as numpy arrays** through [PyO3](https://pyo3.rs) and [rust-numpy](https://github.com/PyO3/rust-numpy).
 
 ## Correctness
 
@@ -111,7 +112,7 @@ python -m venv .venv
 .venv/bin/maturin develop --release
 ```
 
-Run the parity tests:
+Run the parity tests (single envs and vector envs):
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
@@ -137,19 +138,21 @@ Reproduce the benchmark, or profile either version:
 - [x] Targeted parity tests for rare events (unlocking doors, boxes, carrying objects).
 - [x] BabyAI environments, pickling and grid copies.
 - [x] Move the game logic of `step` to Rust.
-- [ ] Faster `reset()` (map generation).
+- [x] Faster `reset()`: build the grid mirror in one pass.
+- [ ] Faster map generation in `reset()` (each environment's own Python code).
 - [x] Batched / vectorized environments running many grids at once.
 - [x] Publish wheels on PyPI.
 
 ## Project layout
 
 ```
-src/lib.rs                     Rust implementation of the observation
+src/lib.rs                     Rust: observation, step logic, batched step
 python/minigrid_rs/__init__.py accelerate(): plugs the Rust code into an env
 python/minigrid_rs/vector.py   make_vec(): many envs stepped in one Rust call
 tests/test_parity.py           byte-for-byte parity against the original
 tests/test_vector.py           parity of make_vec against SyncVectorEnv
 bench/bench_minigrid.py        benchmark and profiler
+CHANGELOG.md                   what changed in each version
 ```
 
 ## License

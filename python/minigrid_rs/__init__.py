@@ -4,6 +4,8 @@ Usage:
     env = gym.make("MiniGrid-DoorKey-8x8-v0")
     accelerate(env)  # same behavior, steps and observations computed in Rust
 
+    envs = make_vec("MiniGrid-DoorKey-8x8-v0", num_envs=64)  # see `vector`
+
 How it works: we keep an encoded copy (numpy, w × h × 3) of the grid,
 updated on every change. From that copy, Rust computes both the game logic
 of a step and the agent's view, instead of walking Python objects.
