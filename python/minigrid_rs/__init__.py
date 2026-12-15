@@ -1,12 +1,16 @@
-"""Speed up the observations of a MiniGrid environment with Rust.
+"""Speed up a MiniGrid environment with Rust.
 
 Usage:
     env = gym.make("MiniGrid-DoorKey-8x8-v0")
-    accelerate(env)  # same behavior, observations computed in Rust
+    accelerate(env)  # same behavior, steps and observations computed in Rust
 
 How it works: we keep an encoded copy (numpy, w × h × 3) of the grid,
-updated on every change, and Rust computes the agent's view from that
-copy instead of walking Python objects.
+updated on every change. From that copy, Rust computes both the game logic
+of a step and the agent's view, instead of walking Python objects.
+
+Steps that change the grid (picking up or dropping an object, opening a
+door or a box) still run the original Python code, as do grids holding
+objects that are not built-in MiniGrid objects.
 
 The objects attached to the environment and its grid are instances of
 module-level classes (not closures), so accelerated environments can be
@@ -15,18 +19,31 @@ pickled and deep-copied, and copies of a grid stay independent.
 
 from __future__ import annotations
 
+import operator
+import types
+
 import numpy as np
+from minigrid.core.world_object import Ball, Box, Door, Floor, Goal, Key, Lava, Wall
 from minigrid.minigrid_env import MiniGridEnv
 
-from ._core import __version__, gen_obs_image
+from ._core import __version__, gen_obs_image, step_and_observe
 
 __all__ = ["__version__", "accelerate", "gen_obs_image"]
 
 _EMPTY = (1, 0, 0)
+_EVENT_GOAL = 1  # see EVENT_* in src/lib.rs
+
+# Objects whose behavior Rust reproduces. Subclasses are excluded on purpose:
+# they may override `can_overlap`, `toggle`, etc.
+_BUILTIN_OBJECTS = frozenset({Wall, Floor, Door, Key, Ball, Box, Goal, Lava})
 
 
 def _encode(obj) -> tuple[int, int, int]:
     return _EMPTY if obj is None else obj.encode()
+
+
+def _is_custom(obj) -> bool:
+    return obj is not None and type(obj) not in _BUILTIN_OBJECTS
 
 
 class _SyncedSet:
@@ -35,15 +52,21 @@ class _SyncedSet:
     It holds its grid and mirror as attributes, so when the grid is copied
     (`Grid.copy()` uses deepcopy) or pickled, the copy gets its own grid and
     mirror instead of writing into the original ones.
+
+    `custom` becomes true as soon as the grid holds an object Rust does not
+    know; from then on, every step of that grid runs in Python.
     """
 
     def __init__(self, grid, enc: np.ndarray) -> None:
         self.grid = grid
         self.enc = enc
+        self.custom = any(_is_custom(obj) for obj in grid.grid)
 
     def __call__(self, i: int, j: int, v) -> None:
         type(self.grid).set(self.grid, i, j, v)
         self.enc[i, j] = _encode(v)
+        if _is_custom(v):
+            self.custom = True
 
 
 class _RustObservation:
@@ -53,12 +76,14 @@ class _RustObservation:
         self.env = env
         self.grid = None
         self.enc: np.ndarray | None = None
+        self.sync: _SyncedSet | None = None
 
     def _attach(self, grid) -> None:
         """Build the mirror of a new grid and keep it in sync through `Grid.set`."""
         self.grid = grid
         self.enc = np.ascontiguousarray(grid.encode())
-        grid.set = _SyncedSet(grid, self.enc)  # on this instance only
+        self.sync = _SyncedSet(grid, self.enc)
+        grid.set = self.sync  # on this instance only
 
     def __call__(self) -> dict:
         env = self.env
@@ -86,10 +111,94 @@ class _RustObservation:
         return {"image": image, "direction": env.agent_dir, "mission": env.mission}
 
 
+class _RustStep(MiniGridEnv):
+    """Placed just above `MiniGridEnv` in the class hierarchy of an accelerated env.
+
+    Environments that override `step` and call `super().step()` (BabyAI,
+    KeyCorridor, DynamicObstacles...) reach this method, so their own logic
+    still runs around it.
+    """
+
+    def step(self, action):
+        obs_fn = self.__dict__.get("gen_obs")
+        if type(obs_fn) is _RustObservation and self.render_mode != "human":
+            grid = self.grid
+            if grid is not obs_fn.grid:
+                obs_fn._attach(grid)
+            if not obs_fn.sync.custom:
+                try:
+                    action_id = operator.index(action)
+                except TypeError:
+                    action_id = None  # let the original code reject it
+                if action_id is not None:
+                    x, y = self.agent_pos
+                    carrying = self.carrying
+                    result = step_and_observe(
+                        obs_fn.enc,
+                        int(x),
+                        int(y),
+                        int(self.agent_dir),
+                        action_id,
+                        self.agent_view_size,
+                        self.see_through_walls,
+                        None if carrying is None else carrying.encode(),
+                    )
+                    if result is not None:
+                        return self._finish_step(x, y, *result)
+        return MiniGridEnv.step(self, action)
+
+    def _finish_step(self, x, y, new_x, new_y, new_dir, event, image):
+        """Apply a step computed in Rust, as `MiniGridEnv.step` would."""
+        self.step_count += 1
+        self.agent_dir = new_dir
+        if new_x != x or new_y != y:
+            self.agent_pos = (new_x, new_y)
+        reward = 0
+        terminated = event != 0
+        if event == _EVENT_GOAL:
+            reward = self._reward()
+        truncated = self.step_count >= self.max_steps
+        obs = {"image": image, "direction": new_dir, "mission": self.mission}
+        return obs, reward, terminated, truncated, {}
+
+
+_FAST_CLASSES: dict[type, type] = {}
+
+
+def _fast_class(cls: type) -> type:
+    """`cls` with `_RustStep` inserted just above `MiniGridEnv`; cached per class."""
+    fast = _FAST_CLASSES.get(cls)
+    if fast is None:
+        namespace = {
+            "__module__": cls.__module__,
+            "__qualname__": cls.__qualname__,
+            "__reduce_ex__": _reduce_ex,
+            "_minigrid_rs_original_class": cls,
+        }
+        fast = types.new_class(cls.__name__, (cls, _RustStep), exec_body=lambda ns: ns.update(namespace))
+        _FAST_CLASSES[cls] = fast
+    return fast
+
+
+def _reduce_ex(self, protocol):
+    # The generated class cannot be found by name, so pickle the original
+    # class and rebuild the accelerated one when loading.
+    return _rebuild, (self._minigrid_rs_original_class,), self.__dict__
+
+
+def _rebuild(cls: type):
+    return cls.__new__(_fast_class(cls))
+
+
 def accelerate(env) -> None:
-    """Replace the environment's `gen_obs` with the Rust implementation."""
+    """Compute the environment's steps and observations in Rust."""
     base = env.unwrapped
     if not isinstance(base, MiniGridEnv):
         raise TypeError("accelerate() expects a MiniGrid environment")
     if not isinstance(base.__dict__.get("gen_obs"), _RustObservation):
         base.gen_obs = _RustObservation(base)
+    if not isinstance(base, _RustStep):
+        try:
+            base.__class__ = _fast_class(type(base))
+        except TypeError:
+            pass  # unusual class layout: only the observation is accelerated
