@@ -18,9 +18,9 @@ from __future__ import annotations
 import numpy as np
 from minigrid.minigrid_env import MiniGridEnv
 
-from ._core import gen_obs_image
+from ._core import __version__, gen_obs_image
 
-__all__ = ["accelerate", "gen_obs_image"]
+__all__ = ["__version__", "accelerate", "gen_obs_image"]
 
 _EMPTY = (1, 0, 0)
 

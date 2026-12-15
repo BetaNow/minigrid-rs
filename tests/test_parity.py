@@ -7,6 +7,7 @@ pickling and deep copies, which must keep both versions in lockstep.
 """
 
 import copy
+import importlib.metadata
 import pickle
 
 import gymnasium as gym
@@ -14,8 +15,10 @@ import minigrid  # noqa: F401  (registers the environments)
 import numpy as np
 import pytest
 from minigrid.core.world_object import Wall
+from minigrid.wrappers import ViewSizeWrapper
 
-from minigrid_rs import accelerate
+import minigrid_rs
+from minigrid_rs import accelerate, gen_obs_image
 
 ENV_IDS = sorted(
     env_id
@@ -149,6 +152,32 @@ def test_grid_copy_is_independent(env_id: str) -> None:
 
     rng = np.random.default_rng(0)
     run_in_lockstep(ref, fast, 500, interaction_policy, rng, env_id)
+
+
+@pytest.mark.parametrize("view_size", [3, 5, 9, 11])
+@pytest.mark.parametrize(
+    "env_id", ["MiniGrid-DoorKey-8x8-v0", "MiniGrid-FourRooms-v0", "BabyAI-KeyCorridor-v0"]
+)
+def test_other_view_sizes(env_id: str, view_size: int) -> None:
+    """Every other test uses the default 7×7 view; check other sizes too."""
+    ref, fast = (ViewSizeWrapper(env, agent_view_size=view_size) for env in make_pair(env_id))
+    obs_ref, obs_fast = ref.reset(seed=0)[0], fast.reset(seed=0)[0]
+    assert obs_fast["image"].shape == (view_size, view_size, 3)
+    assert_same_obs(obs_ref, obs_fast)
+    rng = np.random.default_rng(0)
+    run_in_lockstep(ref, fast, 1_000, interaction_policy, rng, f"{env_id} (view {view_size})")
+
+
+@pytest.mark.parametrize("view_size", [0, 1, 2, 4, 8])
+def test_invalid_view_size_is_rejected(view_size: int) -> None:
+    grid = np.zeros((8, 8, 3), dtype=np.uint8)
+    with pytest.raises(ValueError):
+        gen_obs_image(grid, 1, 1, 0, view_size, False)
+
+
+def test_version_matches_package_metadata() -> None:
+    """The version lives in both Cargo.toml and pyproject.toml; they must agree."""
+    assert minigrid_rs.__version__ == importlib.metadata.version("minigrid-rs")
 
 
 @pytest.mark.parametrize("roundtrip", ["pickle", "deepcopy"])

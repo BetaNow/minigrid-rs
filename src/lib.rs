@@ -139,8 +139,12 @@ fn gen_obs_image<'py>(
     if shape[2] != 3 {
         return Err(PyValueError::new_err("grid must have shape (w, h, 3)"));
     }
-    if agent_dir > 3 || view_size < 3 {
-        return Err(PyValueError::new_err("invalid agent direction or view size"));
+    if agent_dir > 3 {
+        return Err(PyValueError::new_err("agent direction must be 0, 1, 2 or 3"));
+    }
+    // Same rule as MiniGridEnv: the agent sits in the middle of the bottom row.
+    if view_size < 3 || view_size % 2 == 0 {
+        return Err(PyValueError::new_err("view size must be odd and at least 3"));
     }
     let (w, h) = (shape[0], shape[1]);
     let data = grid
@@ -165,5 +169,6 @@ fn gen_obs_image<'py>(
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gen_obs_image, m)?)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
