@@ -5,7 +5,10 @@
 //! (object type, color, state) for every cell.
 
 use numpy::ndarray::Array3;
-use numpy::{IntoPyArray, PyArray3, PyReadonlyArray3, PyUntypedArrayMethods};
+use numpy::{
+    IntoPyArray, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyReadwriteArray1, PyReadwriteArray2, PyReadwriteArray4, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -43,6 +46,41 @@ pub fn observe(
     see_through_walls: bool,
     carried: Option<Cell>,
 ) -> Vec<u8> {
+    let mut out = vec![0; v * v * 3];
+    let mut scratch = Scratch::default();
+    observe_into(grid, w, h, agent, dir, v, see_through_walls, carried, &mut out, &mut scratch);
+    out
+}
+
+/// Working memory of `observe_into`, reused across the envs of a batch.
+#[derive(Default)]
+pub struct Scratch {
+    view: Vec<Cell>,
+    rotated: Vec<Cell>,
+    mask: Vec<bool>,
+}
+
+/// Same as `observe`, but writes the observation into `out` (length `v * v * 3`).
+#[allow(clippy::too_many_arguments)]
+pub fn observe_into(
+    grid: &[u8],
+    w: usize,
+    h: usize,
+    agent: (i64, i64),
+    dir: u8,
+    v: usize,
+    see_through_walls: bool,
+    carried: Option<Cell>,
+    out: &mut [u8],
+    scratch: &mut Scratch,
+) {
+    let Scratch { view, rotated, mask } = scratch;
+    view.clear();
+    view.resize(v * v, EMPTY);
+    rotated.clear();
+    rotated.resize(v * v, EMPTY);
+    mask.clear();
+    mask.resize(v * v, see_through_walls);
     let vi = v as i64;
     let half = vi / 2;
 
@@ -56,7 +94,6 @@ pub fn observe(
 
     // 2. Cut out the view (Grid.slice); outside the grid, the agent sees a wall.
     let idx = |i: usize, j: usize| i * v + j;
-    let mut view = vec![EMPTY; v * v];
     for i in 0..v {
         for j in 0..v {
             let x = top_x + i as i64;
@@ -72,18 +109,16 @@ pub fn observe(
 
     // 3. Rotate left (dir + 1) times (Grid.rotate_left).
     //    One rotation: new[j][v-1-i] = old[i][j].
-    let mut rotated = vec![EMPTY; v * v];
     for _ in 0..((dir as usize + 1) % 4) {
         for i in 0..v {
             for j in 0..v {
                 rotated[idx(j, v - 1 - i)] = view[idx(i, j)];
             }
         }
-        std::mem::swap(&mut view, &mut rotated);
+        std::mem::swap(view, rotated);
     }
 
     // 4. Visibility (Grid.process_vis), reproduced exactly.
-    let mut mask = vec![see_through_walls; v * v];
     if !see_through_walls {
         mask[idx(v / 2, v - 1)] = true;
         for j in (0..v).rev() {
@@ -114,11 +149,9 @@ pub fn observe(
     view[idx(v / 2, v - 1)] = carried.unwrap_or(EMPTY);
 
     // 6. Final encoding (Grid.encode with the visibility mask).
-    let mut out = Vec::with_capacity(v * v * 3);
     for k in 0..v * v {
-        out.extend_from_slice(if mask[k] { &view[k] } else { &UNSEEN });
+        out[k * 3..k * 3 + 3].copy_from_slice(if mask[k] { &view[k] } else { &UNSEEN });
     }
-    out
 }
 
 // More object types (`minigrid.core.constants.OBJECT_TO_IDX`).
@@ -301,10 +334,93 @@ fn step_and_observe<'py>(
     Ok(Some((pos.0, pos.1, dir, event, to_numpy(py, view_size, out)?)))
 }
 
+/// `events` value for an env that `step_batch` left to Python.
+pub const EVENT_PYTHON: u8 = 255;
+
+/// Steps many environments at once, for the vector env.
+///
+/// All arrays have one row per env; only the envs listed in `indices` are
+/// stepped. For each of them, `pos` and `dirs` are updated in place, the
+/// observation is written into `images[i]` and the outcome into
+/// `events[i]`: an `EVENT_*`, or `EVENT_PYTHON` when the step must be done
+/// by the original Python code (then nothing else is written for that env).
+/// `carried[i]` is the encoding of the carried object, or `[0, 0, 0]`
+/// (type "unseen") when the agent carries nothing.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn step_batch<'py>(
+    grids: Vec<PyReadonlyArray3<'py, u8>>,
+    indices: PyReadonlyArray1<'py, i64>,
+    actions: PyReadonlyArray1<'py, i64>,
+    mut pos: PyReadwriteArray2<'py, i64>,
+    mut dirs: PyReadwriteArray1<'py, i64>,
+    carried: PyReadonlyArray2<'py, u8>,
+    see_through_walls: PyReadonlyArray1<'py, bool>,
+    mut events: PyReadwriteArray1<'py, u8>,
+    mut images: PyReadwriteArray4<'py, u8>,
+) -> PyResult<()> {
+    let n = grids.len();
+    let shape = images.shape();
+    let v = shape[1];
+    if shape[0] != n || shape[2] != v || shape[3] != 3 || v < 3 || v % 2 == 0 {
+        return Err(PyValueError::new_err("images must have shape (n, v, v, 3), v odd and >= 3"));
+    }
+    let same_len = [actions.len(), dirs.len(), see_through_walls.len(), events.len()];
+    if same_len.iter().any(|&len| len != n) || pos.shape() != [n, 2] || carried.shape() != [n, 3] {
+        return Err(PyValueError::new_err("every array needs one row per env"));
+    }
+    let not_contiguous = |_| PyValueError::new_err("arrays must be C-contiguous");
+    let indices = indices.as_slice().map_err(not_contiguous)?;
+    let actions = actions.as_slice().map_err(not_contiguous)?;
+    let carried = carried.as_slice().map_err(not_contiguous)?;
+    let see_through_walls = see_through_walls.as_slice().map_err(not_contiguous)?;
+    let pos = pos.as_slice_mut().map_err(not_contiguous)?;
+    let dirs = dirs.as_slice_mut().map_err(not_contiguous)?;
+    let events = events.as_slice_mut().map_err(not_contiguous)?;
+    let images = images.as_slice_mut().map_err(not_contiguous)?;
+    let obs_len = v * v * 3;
+    let mut scratch = Scratch::default();
+
+    for &i in indices {
+        let i = usize::try_from(i)
+            .ok()
+            .filter(|&i| i < n)
+            .ok_or_else(|| PyValueError::new_err("env index out of range"))?;
+        let grid = &grids[i];
+        let gshape = grid.shape();
+        if gshape[2] != 3 {
+            return Err(PyValueError::new_err("grids must have shape (w, h, 3)"));
+        }
+        let (w, h) = (gshape[0], gshape[1]);
+        let data = grid.as_slice().map_err(not_contiguous)?;
+        let dir = dirs[i];
+        let c = &carried[i * 3..i * 3 + 3];
+        let carried_obj = (c[0] != 0).then(|| [c[0], c[1], c[2]]);
+        let agent = (pos[i * 2], pos[i * 2 + 1]);
+        let result = if (0..4).contains(&dir) {
+            step_logic(data, w, h, agent, dir as u8, actions[i], carried_obj.is_some())
+        } else {
+            None
+        };
+        let Some((new_pos, new_dir, event)) = result else {
+            events[i] = EVENT_PYTHON;
+            continue;
+        };
+        pos[i * 2] = new_pos.0;
+        pos[i * 2 + 1] = new_pos.1;
+        dirs[i] = new_dir as i64;
+        events[i] = event;
+        let out = &mut images[i * obs_len..(i + 1) * obs_len];
+        observe_into(data, w, h, new_pos, new_dir, v, see_through_walls[i], carried_obj, out, &mut scratch);
+    }
+    Ok(())
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gen_obs_image, m)?)?;
     m.add_function(wrap_pyfunction!(step_and_observe, m)?)?;
+    m.add_function(wrap_pyfunction!(step_batch, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

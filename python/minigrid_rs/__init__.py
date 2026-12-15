@@ -28,7 +28,7 @@ from minigrid.minigrid_env import MiniGridEnv
 
 from ._core import __version__, gen_obs_image, step_and_observe
 
-__all__ = ["__version__", "accelerate", "gen_obs_image"]
+__all__ = ["RustVectorEnv", "__version__", "accelerate", "gen_obs_image", "make_vec"]
 
 _EMPTY = (1, 0, 0)
 _EVENT_GOAL = 1  # see EVENT_* in src/lib.rs
@@ -227,3 +227,7 @@ def accelerate(env) -> None:
             base.__class__ = _fast_class(type(base))
         except TypeError:
             pass  # unusual class layout: only the observation is accelerated
+
+
+# Imported last: `vector` uses the classes above.
+from .vector import RustVectorEnv, make_vec  # noqa: E402
