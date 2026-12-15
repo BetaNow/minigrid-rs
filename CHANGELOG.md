@@ -2,7 +2,7 @@
 
 Speedups are for a full environment step with random actions, compared with pure Python MiniGrid, on an Apple M2.
 
-## Unreleased
+## 0.1.4 (2026-12-15)
 
 - `make_vec(env_id, num_envs)` and `RustVectorEnv(env_fns)`: a Gymnasium vector env that behaves like `SyncVectorEnv` (`NEXT_STEP` autoreset) and steps all its envs in one Rust call. With 64 envs it runs 23–96× faster than `SyncVectorEnv`.
 - The observation code reuses its working buffers across the envs of a batch.
