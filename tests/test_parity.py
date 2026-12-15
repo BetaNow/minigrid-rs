@@ -15,6 +15,7 @@ import minigrid  # noqa: F401  (registers the environments)
 import numpy as np
 import pytest
 from minigrid.core.world_object import Wall
+from minigrid.minigrid_env import MiniGridEnv
 from minigrid.wrappers import ViewSizeWrapper
 
 import minigrid_rs
@@ -84,6 +85,15 @@ def assert_mirror_in_sync(fast) -> None:
     np.testing.assert_array_equal(enc, fast.unwrapped.grid.encode())
 
 
+def assert_same_agent_state(ref, fast) -> None:
+    a, b = ref.unwrapped, fast.unwrapped
+    assert tuple(map(int, a.agent_pos)) == tuple(map(int, b.agent_pos))
+    assert (a.agent_dir, a.step_count) == (b.agent_dir, b.step_count)
+    assert (a.carrying is None) == (b.carrying is None)
+    if a.carrying is not None:
+        assert a.carrying.encode() == b.carrying.encode()
+
+
 def run_in_lockstep(ref, fast, steps: int, policy, rng, label: str) -> None:
     for step in range(steps):
         action = policy(ref, rng)
@@ -92,6 +102,7 @@ def run_in_lockstep(ref, fast, steps: int, policy, rng, label: str) -> None:
         try:
             assert_same_obs(r1[0], r2[0])
             assert r1[1:4] == r2[1:4]  # reward, terminated, truncated
+            assert_same_agent_state(ref, fast)
             if step % MIRROR_CHECK_EVERY == 0 or r1[2] or r1[3]:
                 assert_mirror_in_sync(fast)
         except AssertionError as e:
@@ -166,6 +177,78 @@ def test_other_view_sizes(env_id: str, view_size: int) -> None:
     assert_same_obs(obs_ref, obs_fast)
     rng = np.random.default_rng(0)
     run_in_lockstep(ref, fast, 1_000, interaction_policy, rng, f"{env_id} (view {view_size})")
+
+
+def test_fast_step_is_used(monkeypatch) -> None:
+    """Moving around an empty room never needs the Python step."""
+    ref, fast = make_pair("MiniGrid-Empty-8x8-v0")
+    python_steps = []
+    original_step = MiniGridEnv.step
+
+    def counting_step(self, action):
+        python_steps.append(self is fast.unwrapped)
+        return original_step(self, action)
+
+    monkeypatch.setattr(MiniGridEnv, "step", counting_step)
+    ref.reset(seed=0)
+    fast.reset(seed=0)
+    rng = np.random.default_rng(0)
+    # every action is handled in Rust here: there is nothing to pick up or toggle
+    run_in_lockstep(ref, fast, 2_000, random_policy, rng, "Empty")
+    assert python_steps and not any(python_steps)
+
+
+class Portal(Wall):
+    """A custom object: looks like a wall, but the agent can walk through it."""
+
+    def can_overlap(self) -> bool:
+        return True
+
+
+def add_portals(env) -> None:
+    """Replace every inner wall with a portal (the outer walls keep the agent in)."""
+    grid = env.unwrapped.grid
+    for j in range(1, grid.height - 1):
+        for i in range(1, grid.width - 1):
+            if isinstance(grid.get(i, j), Wall):
+                grid.set(i, j, Portal())
+
+
+def test_custom_objects_use_the_python_step() -> None:
+    """Rust only knows the built-in objects; anything else must go through Python."""
+    ref, fast = make_pair("MiniGrid-FourRooms-v0")
+    rng = np.random.default_rng(0)
+    on_portal = 0
+    for episode in range(30):
+        ref.reset(seed=episode)
+        fast.reset(seed=episode)
+        add_portals(ref)
+        add_portals(fast)
+        terminated = truncated = False
+        while not (terminated or truncated):
+            action = int(rng.choice([LEFT, RIGHT, FORWARD, FORWARD, FORWARD]))
+            r1, r2 = ref.step(action), fast.step(action)
+            assert_same_obs(r1[0], r2[0])
+            assert r1[1:4] == r2[1:4]
+            assert_same_agent_state(ref, fast)
+            terminated, truncated = r1[2], r1[3]
+            base = ref.unwrapped
+            on_portal += isinstance(base.grid.get(*base.agent_pos), Portal)
+    assert on_portal > 0  # the agent really walked through portals
+
+
+def test_accelerated_env_keeps_its_class() -> None:
+    from minigrid.envs import DoorKeyEnv
+
+    _, fast = make_pair("MiniGrid-DoorKey-8x8-v0")
+    base = fast.unwrapped
+    assert isinstance(base, DoorKeyEnv)
+    assert type(base).__name__ == "DoorKeyEnv"
+    fast_class = type(base)
+    accelerate(fast)  # a second call changes nothing
+    assert type(base) is fast_class
+    for clone in (pickle.loads(pickle.dumps(fast)), copy.deepcopy(fast)):
+        assert type(clone.unwrapped) is type(base)
 
 
 @pytest.mark.parametrize("view_size", [0, 1, 2, 4, 8])
