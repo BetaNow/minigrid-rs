@@ -1,6 +1,7 @@
 # minigrid-rs
 
 [![PyPI](https://img.shields.io/pypi/v/minigrid-rs)](https://pypi.org/project/minigrid-rs/)
+[![Python](https://img.shields.io/pypi/pyversions/minigrid-rs)](https://pypi.org/project/minigrid-rs/)
 [![Release](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml/badge.svg)](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/BetaNow/minigrid-rs/blob/main/LICENSE)
 
@@ -17,11 +18,16 @@ pip install minigrid-rs
 ```python
 import gymnasium as gym
 import minigrid
-from minigrid_rs import accelerate
+from minigrid_rs import accelerate, make_vec
 
+# One environment: same env, same observations, computed in Rust
 env = gym.make("MiniGrid-DoorKey-8x8-v0")
 accelerate(env)  # that's it
 obs, info = env.reset(seed=0)
+
+# Many environments at once, like gym.vector.SyncVectorEnv
+envs = make_vec("MiniGrid-DoorKey-8x8-v0", num_envs=64)
+obs, infos = envs.reset(seed=0)
 ```
 
 ## Results
@@ -100,7 +106,17 @@ Speed is worthless if the results change. [`tests/test_parity.py`](https://githu
 pip install minigrid-rs
 ```
 
-Prebuilt wheels are available for Python ≥ 3.11 on Linux (x86_64, aarch64, glibc and musl), macOS (Intel and Apple Silicon) and Windows (x64). No Rust toolchain needed.
+Prebuilt wheels are available for Python ≥ 3.11 on Linux (x86_64, aarch64, glibc and musl), macOS (Intel and Apple Silicon) and Windows (x64). No Rust toolchain needed. `make_vec` needs minigrid-rs 0.1.4 or later.
+
+## API
+
+| Name | What it does | Since |
+|---|---|---|
+| `accelerate(env)` | Computes the steps and observations of one MiniGrid or BabyAI env in Rust, in place. Accepts a wrapped env. | 0.1.0 (steps since 0.1.2) |
+| `make_vec(env_id, num_envs, **kwargs)` | `num_envs` copies of `gym.make(env_id, **kwargs)` in a `RustVectorEnv`. | 0.1.4 |
+| `RustVectorEnv(env_fns)` | Gymnasium vector env with the same interface and results as `SyncVectorEnv` (`NEXT_STEP` autoreset), stepped in one Rust call. Also has `call`, `get_attr` and `set_attr`. | 0.1.4 |
+| `gen_obs_image(grid, agent_x, agent_y, agent_dir, view_size, see_through_walls, carried=None)` | Low level: the agent's view, from an encoded grid of shape `(width, height, 3)`. | 0.1.0 |
+| `__version__` | The installed version. | 0.1.1 |
 
 ## Development
 
@@ -154,6 +170,10 @@ tests/test_vector.py           parity of make_vec against SyncVectorEnv
 bench/bench_minigrid.py        benchmark and profiler
 CHANGELOG.md                   what changed in each version
 ```
+
+## Changelog
+
+What changed in each version is in [`CHANGELOG.md`](https://github.com/BetaNow/minigrid-rs/blob/main/CHANGELOG.md) and on the [Releases](https://github.com/BetaNow/minigrid-rs/releases) page.
 
 ## License
 
