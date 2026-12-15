@@ -46,6 +46,31 @@ def _is_custom(obj) -> bool:
     return obj is not None and type(obj) not in _BUILTIN_OBJECTS
 
 
+def _encode_grid(grid) -> tuple[np.ndarray, bool]:
+    """Same result as `grid.encode()`, plus whether the grid holds custom objects.
+
+    `Grid.encode` writes every cell into numpy one value at a time, empty
+    cells included. Here only occupied cells are encoded, in one pass, and
+    numpy is written once. This runs at every reset.
+    """
+    width, height = grid.width, grid.height
+    flat = np.empty((height * width, 3), dtype=np.uint8)
+    flat[:] = _EMPTY
+    cells, codes = [], []
+    custom = False
+    for k, obj in enumerate(grid.grid):
+        if obj is not None:
+            cells.append(k)
+            codes.append(obj.encode())
+            if type(obj) not in _BUILTIN_OBJECTS:
+                custom = True
+    if cells:
+        flat[cells] = codes
+    # `grid.grid` is indexed [j * width + i]; the mirror is indexed [i, j].
+    enc = np.ascontiguousarray(flat.reshape(height, width, 3).transpose(1, 0, 2))
+    return enc, custom
+
+
 class _SyncedSet:
     """Replacement for `Grid.set` on one grid: sets the cell, then updates the mirror.
 
@@ -57,10 +82,10 @@ class _SyncedSet:
     know; from then on, every step of that grid runs in Python.
     """
 
-    def __init__(self, grid, enc: np.ndarray) -> None:
+    def __init__(self, grid, enc: np.ndarray, custom: bool) -> None:
         self.grid = grid
         self.enc = enc
-        self.custom = any(_is_custom(obj) for obj in grid.grid)
+        self.custom = custom
 
     def __call__(self, i: int, j: int, v) -> None:
         type(self.grid).set(self.grid, i, j, v)
@@ -81,8 +106,8 @@ class _RustObservation:
     def _attach(self, grid) -> None:
         """Build the mirror of a new grid and keep it in sync through `Grid.set`."""
         self.grid = grid
-        self.enc = np.ascontiguousarray(grid.encode())
-        self.sync = _SyncedSet(grid, self.enc)
+        self.enc, custom = _encode_grid(grid)
+        self.sync = _SyncedSet(grid, self.enc, custom)
         grid.set = self.sync  # on this instance only
 
     def __call__(self) -> dict:

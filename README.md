@@ -4,7 +4,7 @@
 [![Release](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml/badge.svg)](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/BetaNow/minigrid-rs/blob/main/LICENSE)
 
-**Rust-accelerated [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 13–41× faster environment step, with byte-identical results.**
+**Rust-accelerated [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 17–43× faster environment step, with byte-identical results.**
 
 MiniGrid is a widely used collection of grid-world environments for reinforcement learning research. It is written in pure Python, and an RL agent needs millions of environment steps, so the speed of a single step matters.
 
@@ -30,14 +30,14 @@ Full environment step (random actions, best of 3 runs of 50,000 steps):
 
 | Environment | Python (steps/s) | Rust (steps/s) | Speedup |
 |---|---:|---:|---:|
-| `MiniGrid-Empty-8x8-v0` | 17,738 | 731,504 | **41.2×** |
-| `MiniGrid-DoorKey-8x8-v0` | 15,689 | 641,879 | **40.9×** |
-| `MiniGrid-FourRooms-v0` | 12,815 | 310,751 | **24.2×** |
-| `MiniGrid-MultiRoom-N6-v0` | 13,561 | 180,610 | **13.3×** |
+| `MiniGrid-Empty-8x8-v0` | 17,755 | 772,891 | **43.5×** |
+| `MiniGrid-DoorKey-8x8-v0` | 15,699 | 664,174 | **42.3×** |
+| `MiniGrid-FourRooms-v0` | 12,624 | 443,283 | **35.1×** |
+| `MiniGrid-MultiRoom-N6-v0` | 13,691 | 237,564 | **17.4×** |
 
 *Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1.*
 
-A step now takes about 1.4 µs in every environment. What is left is mostly `reset()`: each new episode generates a new map in Python, which is 58% of the time in `FourRooms` and 76% in `MultiRoom-N6`, against 7–12% in `Empty` and `DoorKey`.
+A step now takes about 1.4 µs in every environment. What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`. The mirror of each new grid is built in a single pass over the occupied cells, which made `reset()` 1.3–2.1× faster than with `Grid.encode()`.
 
 ## Why it was slow
 

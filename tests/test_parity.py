@@ -237,6 +237,20 @@ def test_custom_objects_use_the_python_step() -> None:
     assert on_portal > 0  # the agent really walked through portals
 
 
+def test_custom_objects_found_in_a_new_grid() -> None:
+    """A grid that already holds custom objects when it is attached is detected too."""
+    ref, fast = make_pair("MiniGrid-FourRooms-v0")
+    ref.reset(seed=0)
+    fast.reset(seed=0)
+    for env in (ref, fast):
+        add_portals(env)
+        env.unwrapped.grid = env.unwrapped.grid.copy()  # a new grid object
+    r1, r2 = ref.step(FORWARD), fast.step(FORWARD)
+    assert_same_obs(r1[0], r2[0])
+    assert fast.unwrapped.gen_obs.grid is fast.unwrapped.grid
+    assert fast.unwrapped.gen_obs.sync.custom
+
+
 def test_accelerated_env_keeps_its_class() -> None:
     from minigrid.envs import DoorKeyEnv
 
