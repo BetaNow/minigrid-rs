@@ -5,7 +5,7 @@
 [![Release](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml/badge.svg)](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/BetaNow/minigrid-rs/blob/main/LICENSE)
 
-**Rust-accelerated [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 17–43× faster environment step, up to 96× with many envs at once, with byte-identical results.**
+**Rust-accelerated [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 17–38× faster environment step, up to 94× with many envs at once, with byte-identical results.**
 
 MiniGrid is a widely used collection of grid-world environments for reinforcement learning research. It is written in pure Python, and an RL agent needs millions of environment steps, so the speed of a single step matters.
 
@@ -36,14 +36,14 @@ One environment, full step (random actions, best of 3 runs of 50,000 steps):
 
 | Environment | Python (steps/s) | Rust (steps/s) | Speedup |
 |---|---:|---:|---:|
-| `MiniGrid-Empty-8x8-v0` | 17,755 | 772,891 | **43.5×** |
-| `MiniGrid-DoorKey-8x8-v0` | 15,699 | 664,174 | **42.3×** |
-| `MiniGrid-FourRooms-v0` | 12,624 | 443,283 | **35.1×** |
-| `MiniGrid-MultiRoom-N6-v0` | 13,691 | 237,564 | **17.4×** |
+| `MiniGrid-Empty-8x8-v0` | 17,677 | 650,896 | **36.8×** |
+| `MiniGrid-DoorKey-8x8-v0` | 15,457 | 589,974 | **38.2×** |
+| `MiniGrid-FourRooms-v0` | 12,984 | 404,626 | **31.2×** |
+| `MiniGrid-MultiRoom-N6-v0` | 13,368 | 233,345 | **17.5×** |
 
 *Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1.*
 
-A step takes about 1.4 µs in every environment. What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`.
+A step takes about 1.6 µs in every environment, including a check that the grid's methods were not replaced (see [Limitations](#limitations)). What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`.
 
 ## Many environments at once
 
@@ -61,10 +61,10 @@ obs, rewards, terminations, truncations, infos = envs.step(envs.action_space.sam
 
 | Environment | `SyncVectorEnv` | `SyncVectorEnv` + `accelerate()` | `make_vec` | Speedup |
 |---|---:|---:|---:|---:|
-| `MiniGrid-Empty-8x8-v0` | 16,618 | 408,728 | 1,587,630 | **96×** |
-| `MiniGrid-DoorKey-8x8-v0` | 14,688 | 365,776 | 1,094,255 | **75×** |
-| `MiniGrid-FourRooms-v0` | 12,395 | 296,892 | 640,772 | **52×** |
-| `MiniGrid-MultiRoom-N6-v0` | 12,972 | 189,375 | 296,876 | **23×** |
+| `MiniGrid-Empty-8x8-v0` | 16,637 | 381,534 | 1,558,645 | **94×** |
+| `MiniGrid-DoorKey-8x8-v0` | 14,576 | 350,442 | 1,106,913 | **76×** |
+| `MiniGrid-FourRooms-v0` | 12,171 | 276,849 | 631,172 | **52×** |
+| `MiniGrid-MultiRoom-N6-v0` | 13,068 | 187,207 | 301,466 | **23×** |
 
 One `step_batch` call steps every env it can and writes their observations straight into the `(n, 7, 7, 3)` batch, which removes the per-env Python call and the concatenation `SyncVectorEnv` does. The rest still goes through each env's own Python `step`, one by one: grid-changing actions, custom objects, resets, envs with extra wrappers, and envs whose class overrides `step` (BabyAI, `KeyCorridor`...). For those, `make_vec` is about as fast as `SyncVectorEnv` with `accelerate()`. Each env's Python state (`agent_pos`, `agent_dir`, `step_count`) is kept up to date.
 

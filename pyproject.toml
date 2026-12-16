@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "minigrid-rs"
-version = "0.1.4"
+version = "0.1.5"
 description = "Rust-accelerated MiniGrid: faster steps and vector envs, byte-identical results"
 readme = "README.md"
 license = "MIT"

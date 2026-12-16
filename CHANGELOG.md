@@ -2,11 +2,11 @@
 
 Speedups are for a full environment step with random actions, compared with pure Python MiniGrid, on an Apple M2.
 
-## Unreleased
+## 0.1.5 (2026-12-16)
 
 - Fixed: custom grid accessors were ignored. MiniGrid builds observations and steps through `Grid.get`, `slice`, `rotate_left`, `process_vis` and `encode`, and a wrapper can replace them (a `Grid` subclass, or a method patched on the class or on one grid), for example to hide cells from the agent. minigrid-rs read its own copy of the grid instead. Such grids now run the original Python code, in `accelerate()` and in `make_vec`.
 - Tested against MiniGrid's pending pure Python speedup ([Farama-Foundation/Minigrid#594](https://github.com/Farama-Foundation/Minigrid/pull/594)): all parity tests pass, and so do MiniGrid's own environment, wrapper and grid tests run on accelerated envs. CI also runs the parity tests against MiniGrid's main branch.
-- Checking the grid on every step costs about 0.15 µs: a single env runs about 10% fewer steps per second (DoorKey-8x8: 37× instead of 42×). `make_vec` checks at reset and after `call`/`set_attr` only, and keeps its speed.
+- Checking the grid on every step costs about 0.15 µs: a single env runs about 10% fewer steps per second, and the full step is now 17–38× faster than Python. `make_vec` checks at reset and after `call`/`set_attr` only, and keeps its speed (23–94× faster than `SyncVectorEnv` with 64 envs).
 
 ## 0.1.4 (2026-12-15)
 
