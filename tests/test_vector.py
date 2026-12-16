@@ -9,7 +9,7 @@ import gymnasium as gym
 import numpy as np
 import pytest
 from gymnasium.error import ResetNeeded
-from test_parity import ENV_IDS, Portal, assert_same_agent_state, interaction_policy
+from test_parity import ENV_IDS, HiddenGoalGrid, Portal, assert_same_agent_state, interaction_policy
 
 import minigrid_rs
 from minigrid_rs import RustVectorEnv, make_vec
@@ -160,6 +160,23 @@ def test_custom_objects_added_through_call() -> None:
     fast.call("gen_obs")  # lets the vector env see the change
     assert not fast._batched.any()
     run_in_lockstep(ref, fast, 50, random_batch, np.random.default_rng(0), "portals")
+
+
+def test_custom_grid_set_through_set_attr() -> None:
+    """A grid with its own `get`, set with `set_attr`, moves the envs back to Python."""
+    ref, fast = make_pair("MiniGrid-Empty-5x5-v0")
+    ref.reset(seed=0)
+    fast.reset(seed=0)
+    for vec in (ref, fast):
+        grids = []
+        for env in vec.envs:
+            base = env.unwrapped
+            grid = HiddenGoalGrid(base.width, base.height)
+            grid.grid = base.grid.grid
+            grids.append(grid)
+        vec.set_attr("grid", grids)
+    assert not fast._batched.any()
+    run_in_lockstep(ref, fast, 50, random_batch, np.random.default_rng(0), "hidden goals")
 
 
 def test_step_before_reset_raises() -> None:

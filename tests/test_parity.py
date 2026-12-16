@@ -14,7 +14,9 @@ import gymnasium as gym
 import minigrid  # noqa: F401  (registers the environments)
 import numpy as np
 import pytest
-from minigrid.core.world_object import Wall
+from minigrid.core.constants import OBJECT_TO_IDX
+from minigrid.core.grid import Grid
+from minigrid.core.world_object import Goal, Wall
 from minigrid.minigrid_env import MiniGridEnv
 from minigrid.wrappers import ViewSizeWrapper
 
@@ -249,6 +251,73 @@ def test_custom_objects_found_in_a_new_grid() -> None:
     assert_same_obs(r1[0], r2[0])
     assert fast.unwrapped.gen_obs.grid is fast.unwrapped.grid
     assert fast.unwrapped.gen_obs.sync.custom
+
+
+def hide_goals(get):
+    """Wrap a `get` so that goals read as empty cells (they stay in the grid)."""
+
+    def get_without_goals(i, j):
+        cell = get(i, j)
+        return None if isinstance(cell, Goal) else cell
+
+    return get_without_goals
+
+
+def get_without_goals(grid, i, j):
+    return hide_goals(Grid.__dict__["get"].__get__(grid))(i, j)
+
+
+class HiddenGoalGrid(Grid):
+    get = get_without_goals
+
+
+def patch_grid(env, patch: str) -> None:
+    """Hide the goals of `env` the way a wrapper could, without changing the cells."""
+    base = env.unwrapped
+    if patch == "subclass":
+        grid = HiddenGoalGrid(base.width, base.height)
+        grid.grid = base.grid.grid
+        base.grid = grid
+    elif patch == "instance get":
+        base.grid.get = hide_goals(base.grid.get)
+    elif patch == "instance slice":
+        original_slice = base.grid.slice
+
+        def slice_without_goals(*args):
+            view = original_slice(*args)
+            view.get = hide_goals(view.get)
+            return view
+
+        base.grid.slice = slice_without_goals
+
+
+# From the agent's start in Empty-5x5: look all around, then walk onto the goal.
+TO_THE_GOAL = [RIGHT] * 4 + [FORWARD, FORWARD, RIGHT, FORWARD, FORWARD, LEFT, LEFT]
+
+
+@pytest.mark.parametrize("patch", ["subclass", "instance get", "instance slice", "class get"])
+def test_custom_grid_accessors_are_respected(patch: str, monkeypatch) -> None:
+    """MiniGrid builds observations through `Grid.get`, `slice`...; replacing one changes them."""
+    ref, fast = make_pair("MiniGrid-Empty-5x5-v0")
+    ref.reset(seed=0)
+    fast.reset(seed=0)
+    if patch == "class get":
+        original_get = Grid.get
+        monkeypatch.setattr(Grid, "get", lambda grid, i, j: hide_goals(original_get.__get__(grid))(i, j))
+    else:
+        patch_grid(ref, patch)
+        patch_grid(fast, patch)
+    for step, action in enumerate(TO_THE_GOAL):
+        r1, r2 = ref.step(action), fast.step(action)
+        try:
+            assert_same_obs(r1[0], r2[0])
+            assert r1[1:4] == r2[1:4]
+            assert_same_agent_state(ref, fast)
+            assert OBJECT_TO_IDX["goal"] not in r2[0]["image"][:, :, 0]
+        except AssertionError as e:
+            raise AssertionError(f"{patch}, step {step}, action {action}") from e
+    grid = fast.unwrapped.grid
+    assert isinstance(grid.grid[3 * grid.width + 3], Goal)  # hidden, but still there
 
 
 def test_accelerated_env_keeps_its_class() -> None:

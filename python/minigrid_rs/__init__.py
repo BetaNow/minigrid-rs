@@ -12,7 +12,9 @@ of a step and the agent's view, instead of walking Python objects.
 
 Steps that change the grid (picking up or dropping an object, opening a
 door or a box) still run the original Python code, as do grids holding
-objects that are not built-in MiniGrid objects.
+objects that are not built-in MiniGrid objects, and grids whose accessors
+were replaced (a `Grid` subclass, or `get`, `slice`... patched on the class
+or on one grid).
 
 The objects attached to the environment and its grid are instances of
 module-level classes (not closures), so accelerated environments can be
@@ -25,6 +27,7 @@ import operator
 import types
 
 import numpy as np
+from minigrid.core.grid import Grid
 from minigrid.core.world_object import Ball, Box, Door, Floor, Goal, Key, Lava, Wall
 from minigrid.minigrid_env import MiniGridEnv
 
@@ -38,6 +41,38 @@ _EVENT_GOAL = 1  # see EVENT_* in src/lib.rs
 # Objects whose behavior Rust reproduces. Subclasses are excluded on purpose:
 # they may override `can_overlap`, `toggle`, etc.
 _BUILTIN_OBJECTS = frozenset({Wall, Floor, Door, Key, Ball, Box, Goal, Lava})
+
+
+# Grid methods whose result Rust reproduces. MiniGrid lets a wrapper or a
+# subclass replace them (to hide cells from the agent, for example).
+_GET, _SET, _SLICE = Grid.get, Grid.set, Grid.slice
+_ROTATE_LEFT, _PROCESS_VIS, _ENCODE = Grid.rotate_left, Grid.process_vis, Grid.encode
+
+
+def _rust_can_read(grid, sync: _SyncedSet | None) -> bool:
+    """Whether Rust may read `grid` through its mirror.
+
+    True for a plain `Grid` whose methods nobody replaced, on the class or
+    on this grid, apart from `set`, which must be `sync` (None: not set on
+    the instance). Otherwise the original Python code runs, so custom
+    accessors are respected. This runs on every step, so it is kept to
+    identity checks.
+    """
+    if type(grid) is not Grid:
+        return False
+    attrs = grid.__dict__
+    # A plain grid holds width, height and grid, plus `set` once accelerated;
+    # any other entry (`get`, `slice`...) may override a method.
+    if attrs.get("set") is not sync or len(attrs) != (3 if sync is None else 4):
+        return False
+    return (
+        Grid.get is _GET
+        and Grid.set is _SET
+        and Grid.slice is _SLICE
+        and Grid.rotate_left is _ROTATE_LEFT
+        and Grid.process_vis is _PROCESS_VIS
+        and Grid.encode is _ENCODE
+    )
 
 
 def _encode(obj) -> tuple[int, int, int]:
@@ -112,11 +147,27 @@ class _RustObservation:
         self.sync = _SyncedSet(grid, self.enc, custom)
         grid.set = self.sync  # on this instance only
 
+    def ready(self, grid) -> bool:
+        """Whether Rust can read `grid`; attaches it first if it is new.
+
+        A new grid comes from a reset, or replaced the previous one.
+        """
+        if grid is self.grid:
+            return _rust_can_read(grid, self.sync)
+        # A copy of an accelerated grid carries a copy of its `_SyncedSet`.
+        own_set = grid.__dict__.get("set")
+        if not (type(own_set) is _SyncedSet and own_set.grid is grid):
+            own_set = None
+        if not _rust_can_read(grid, own_set):
+            return False
+        self._attach(grid)
+        return True
+
     def __call__(self) -> dict:
         env = self.env
         grid = env.grid
-        if grid is not self.grid:
-            self._attach(grid)  # new grid (after reset) or grid replaced
+        if not self.ready(grid):
+            return MiniGridEnv.gen_obs(env)
         enc = self.enc
 
         # Opening or unlocking a door mutates the object without going
@@ -149,10 +200,7 @@ class _RustStep(MiniGridEnv):
     def step(self, action):
         obs_fn = self.__dict__.get("gen_obs")
         if type(obs_fn) is _RustObservation and self.render_mode != "human":
-            grid = self.grid
-            if grid is not obs_fn.grid:
-                obs_fn._attach(grid)
-            if not obs_fn.sync.custom:
+            if obs_fn.ready(self.grid) and not obs_fn.sync.custom:
                 try:
                     action_id = operator.index(action)
                 except TypeError:
