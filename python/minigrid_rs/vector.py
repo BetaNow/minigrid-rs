@@ -118,7 +118,7 @@ class RustVectorEnv(VectorEnv):
         batched = (
             bool(self._rust_ok[i])
             and type(obs_fn) is _RustObservation
-            and obs_fn.grid is base.grid
+            and obs_fn.ready(base.grid)
             and not obs_fn.sync.custom
         )
         self._batched[i] = batched
