@@ -2,6 +2,10 @@
 
 Speedups are for a full environment step with random actions, compared with pure Python MiniGrid, on an Apple M2.
 
+## Unreleased
+
+- `bench/train_ppo.py`: a PPO training run on MiniGrid, timed with `SyncVectorEnv`, `SyncVectorEnv` + `accelerate()` or `make_vec`. On an Apple M2 with PyTorch on one CPU thread, a whole run is about 1.4× faster, the time spent in the env drops from 28–29% to 1–4%, and the three runs end with the same network weights.
+
 ## 0.1.5 (2026-12-16)
 
 - Fixed: custom grid accessors were ignored. MiniGrid builds observations and steps through `Grid.get`, `slice`, `rotate_left`, `process_vis` and `encode`, and a wrapper can replace them (a `Grid` subclass, or a method patched on the class or on one grid), for example to hide cells from the agent. minigrid-rs read its own copy of the grid instead. Such grids now run the original Python code, in `accelerate()` and in `make_vec`.

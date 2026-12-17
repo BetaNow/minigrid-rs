@@ -68,6 +68,25 @@ obs, rewards, terminations, truncations, infos = envs.step(envs.action_space.sam
 
 One `step_batch` call steps every env it can and writes their observations straight into the `(n, 7, 7, 3)` batch, which removes the per-env Python call and the concatenation `SyncVectorEnv` does. The rest still goes through each env's own Python `step`, one by one: grid-changing actions, custom objects, resets, envs with extra wrappers, and envs whose class overrides `step` (BabyAI, `KeyCorridor`...). For those, `make_vec` is about as fast as `SyncVectorEnv` with `accelerate()`. Each env's Python state (`agent_pos`, `agent_dir`, `step_count`) is kept up to date.
 
+## In a training run
+
+[`bench/train_ppo.py`](https://github.com/BetaNow/minigrid-rs/blob/main/bench/train_ppo.py) trains PPO with the usual MiniGrid setup (a small CNN on the 7×7 view, 16 envs, 128 steps per env per update, 4 epochs, minibatches of 256) and times the whole run, network included. Same seed for the three vector envs:
+
+| Environment, frames | Vector env | Total | Time in the env | Speedup |
+|---|---|---:|---:|---:|
+| `DoorKey-5x5`, 200k | `SyncVectorEnv` | 46.7 s | 13.0 s (28%) | 1.00× |
+| | `SyncVectorEnv` + `accelerate()` | 34.7 s | 1.5 s (4%) | 1.35× |
+| | `make_vec` | 32.5 s | 1.0 s (3%) | **1.44×** |
+| `DoorKey-8x8`, 1M | `SyncVectorEnv` | 231.8 s | 67.2 s (29%) | 1.00× |
+| | `SyncVectorEnv` + `accelerate()` | 165.4 s | 4.0 s (2%) | **1.40×** |
+| | `make_vec` | 169.0 s | 1.8 s (1%) | 1.37× |
+
+*Apple M2, PyTorch 2.15 on one CPU thread (the fastest setting for this network: 8 threads were 2.7× slower), Python 3.14, MiniGrid 3.3.0, minigrid-rs 0.1.5.*
+
+The three runs of each environment end with the same network weights and the same learning curve, since the envs give the same observations and rewards. The agent solves `DoorKey-5x5` (mean return 0.93 after 50k frames); on `DoorKey-8x8` it found no reward within 1M frames with these settings, which doesn't affect the timings.
+
+In this setup the network takes most of the time once the env is in Rust, so the whole run is about 1.4× faster. The gain is larger when learning is cheaper relative to stepping, for example with a faster learner or more envs per update.
+
 ## Why it was slow
 
 Profiling `DoorKey-8x8` showed that **~88% of the step time** was spent in a single function, `MiniGridEnv.gen_obs_grid`, which builds the agent's 7×7 egocentric view:
@@ -144,6 +163,13 @@ Reproduce the benchmark, or profile either version:
 .venv/bin/python bench/bench_minigrid.py --vector 64
 ```
 
+Time a PPO training run (needs PyTorch) with each vector env:
+
+```bash
+.venv/bin/python bench/train_ppo.py --env MiniGrid-DoorKey-5x5-v0 --frames 200000 --vec python
+.venv/bin/python bench/train_ppo.py --env MiniGrid-DoorKey-5x5-v0 --frames 200000 --vec make_vec
+```
+
 ## Limitations
 
 - `accelerate()` patches a single environment instance (its class, `gen_obs` and its grid's `set`). It assumes the environment changes its grid through `Grid.set`, which all built-in MiniGrid and BabyAI environments do. Custom code that writes to `grid.grid` directly, or changes an object's state anywhere other than the cell in front of the agent (for example opening a door from a script), would get stale observations and wrong steps.
@@ -171,6 +197,7 @@ python/minigrid_rs/vector.py   make_vec(): many envs stepped in one Rust call
 tests/test_parity.py           byte-for-byte parity against the original
 tests/test_vector.py           parity of make_vec against SyncVectorEnv
 bench/bench_minigrid.py        benchmark and profiler
+bench/train_ppo.py             PPO training run, timed
 CHANGELOG.md                   what changed in each version
 ```
 
