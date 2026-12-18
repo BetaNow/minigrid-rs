@@ -18,6 +18,11 @@ straight into the batch. The rest still go through their own Python
   box), and grids holding custom objects;
 - resets.
 
+When a wrapper changes the observation's layout (`ImgObsWrapper`,
+`DirectionObsWrapper`, `SymbolicObsWrapper`...), there is nothing to batch
+in Rust: the vector env then hands everything to a `SyncVectorEnv` over the
+same (accelerated) envs.
+
 Each env's Python state (`agent_pos`, `agent_dir`, `step_count`) is kept
 up to date, so code that reads it sees what `SyncVectorEnv` would show.
 """
@@ -29,10 +34,12 @@ from typing import Any
 
 import gymnasium as gym
 import numpy as np
+from gymnasium import spaces
 from gymnasium.error import ResetNeeded
-from gymnasium.vector import AutoresetMode, VectorEnv
+from gymnasium.vector import AutoresetMode, SyncVectorEnv, VectorEnv
 from gymnasium.vector.utils import batch_space
 from gymnasium.wrappers import OrderEnforcing, PassiveEnvChecker
+from minigrid.core.mission import MissionSpace
 
 from . import _RustObservation, _RustStep, accelerate
 from ._core import step_batch
@@ -65,6 +72,23 @@ def _rust_can_step(env: gym.Env) -> bool:
     )
 
 
+def _has_minigrid_layout(space: gym.Space) -> bool:
+    """Whether observations are MiniGrid's own dict: a square uint8 `image`
+    (any view size), plus `direction` and a `mission` string."""
+    if not (isinstance(space, spaces.Dict) and space.spaces.keys() == {"image", "direction", "mission"}):
+        return False
+    image = space["image"]
+    return (
+        isinstance(image, spaces.Box)
+        and image.dtype == np.uint8
+        and len(image.shape) == 3
+        and image.shape[0] == image.shape[1]
+        and image.shape[2] == 3
+        and isinstance(space["direction"], spaces.Discrete)
+        and isinstance(space["mission"], MissionSpace)  # not encoded as numbers
+    )
+
+
 class RustVectorEnv(VectorEnv):
     """A `SyncVectorEnv` for MiniGrid that steps the envs in one Rust call."""
 
@@ -73,6 +97,19 @@ class RustVectorEnv(VectorEnv):
         self.envs = [env_fn() for env_fn in env_fns]
         for env in self.envs:
             accelerate(env)
+        # Observations of another layout: a plain `SyncVectorEnv` does the work.
+        self._sync_vec: SyncVectorEnv | None = None
+        if not all(_has_minigrid_layout(env.observation_space) for env in self.envs):
+            self._sync_vec = sync = SyncVectorEnv([lambda env=env: env for env in self.envs])
+            self.num_envs = sync.num_envs
+            self.autoreset_mode = sync.autoreset_mode
+            self.metadata = sync.metadata
+            self.render_mode = sync.render_mode
+            self.single_action_space = sync.single_action_space
+            self.action_space = sync.action_space
+            self.single_observation_space = sync.single_observation_space
+            self.observation_space = sync.observation_space
+            return
         self.num_envs = n = len(self.envs)
         first = self.envs[0]
         self.autoreset_mode = AutoresetMode.NEXT_STEP
@@ -104,6 +141,24 @@ class RustVectorEnv(VectorEnv):
         self._images = np.zeros((n, view, view, 3), dtype=np.uint8)
         self._autoreset = np.zeros(n, dtype=bool)
         self._has_reset = False
+        # `_SyncedSet` (and its `doors_version`) of each env stepped by Rust.
+        self._syncs: list = [None] * n
+        self._door_versions: list = [None] * n
+        # Every door of those envs, as `(entry, mirror, i, j)`; rebuilt when
+        # the set of doors of an env changed.
+        self._doors: list = []
+        self._doors_stale = True
+
+    def _store_obs(self, i: int, obs: dict) -> None:
+        """Put the observation returned by env `i` into the batch.
+
+        Called after `_sync_from_env(i)`. A wrapper may have changed the
+        values (not the layout), so they are taken from the observation; for
+        the envs stepped in Rust, they match the state copied from the env.
+        """
+        self._images[i] = obs["image"]
+        self._dirs[i] = obs["direction"]
+        self._missions[i] = obs["mission"]
 
     def _sync_from_env(self, i: int) -> None:
         """Copy the state of env `i` into the arrays, after Python changed it."""
@@ -122,9 +177,32 @@ class RustVectorEnv(VectorEnv):
             and not obs_fn.sync.custom
         )
         self._batched[i] = batched
+        sync = obs_fn.sync if batched else None
+        version = None if sync is None else (sync, sync.doors_version)
+        if version != self._door_versions[i]:
+            self._door_versions[i] = version
+            self._doors_stale = True
+        self._syncs[i] = sync
         if batched:
             self._grids[i] = obs_fn.enc
             self._see_through_walls[i] = base.see_through_walls
+
+    def _refresh_doors(self) -> None:
+        """`_SyncedSet.refresh_doors` for every env stepped by Rust, in one loop."""
+        if self._doors_stale:
+            self._doors = [
+                (entry, sync.enc, i, j)
+                for sync in self._syncs
+                if sync is not None
+                for (i, j), entry in sync.doors.items()
+            ]
+            self._doors_stale = False
+        for entry, enc, i, j in self._doors:
+            door = entry[0]
+            state = 0 if door.is_open else 2 if door.is_locked else 1
+            if state != entry[1]:
+                entry[1] = state
+                enc[i, j, 2] = state
 
     def _observations(self) -> dict:
         return {
@@ -139,6 +217,8 @@ class RustVectorEnv(VectorEnv):
         seed: int | list[int | None] | None = None,
         options: dict[str, Any] | None = None,
     ) -> tuple[dict, dict[str, Any]]:
+        if self._sync_vec is not None:
+            return self._sync_vec.reset(seed=seed, options=options)
         n = self.num_envs
         if seed is None:
             seed = [None] * n
@@ -158,13 +238,15 @@ class RustVectorEnv(VectorEnv):
         infos: dict[str, Any] = {}
         for i in to_reset:
             obs, info = self.envs[i].reset(seed=seed[i], options=options)
-            self._images[i] = obs["image"]
             self._autoreset[i] = False
             self._sync_from_env(i)
+            self._store_obs(i, obs)
             infos = self._add_info(infos, info, i)
         return self._observations(), infos
 
     def step(self, actions) -> tuple[dict, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+        if self._sync_vec is not None:
+            return self._sync_vec.step(actions)
         if not self._has_reset:
             raise ResetNeeded("call reset() before step()")
         n = self.num_envs
@@ -179,6 +261,7 @@ class RustVectorEnv(VectorEnv):
         in_python = np.flatnonzero(~in_rust).tolist()
         indices = np.flatnonzero(in_rust)
         if indices.size and np.issubdtype(actions.dtype, np.integer):
+            self._refresh_doors()
             step_batch(
                 self._grids,
                 indices,
@@ -221,8 +304,8 @@ class RustVectorEnv(VectorEnv):
                 obs, info = env.reset()
             else:
                 obs, rewards[i], terminations[i], truncations[i], info = env.step(actions[i])
-            self._images[i] = obs["image"]
             self._sync_from_env(i)
+            self._store_obs(i, obs)
             infos = self._add_info(infos, info, i)
 
         self._autoreset = terminations | truncations
@@ -233,6 +316,8 @@ class RustVectorEnv(VectorEnv):
 
     def call(self, name: str, *args: Any, **kwargs: Any) -> tuple[Any, ...]:
         """Call a method (or read an attribute) of every env, like `SyncVectorEnv.call`."""
+        if self._sync_vec is not None:
+            return self._sync_vec.call(name, *args, **kwargs)
         results = []
         for i, env in enumerate(self.envs):
             value = env.get_wrapper_attr(name)
@@ -244,6 +329,8 @@ class RustVectorEnv(VectorEnv):
         return tuple(env.get_wrapper_attr(name) for env in self.envs)
 
     def set_attr(self, name: str, values: Any) -> None:
+        if self._sync_vec is not None:
+            return self._sync_vec.set_attr(name, values)
         if not isinstance(values, (list, tuple)):
             values = [values] * self.num_envs
         if len(values) != self.num_envs:
@@ -253,5 +340,8 @@ class RustVectorEnv(VectorEnv):
             self._sync_from_env(i)
 
     def close_extras(self, **kwargs: Any) -> None:
+        if self._sync_vec is not None:
+            self._sync_vec.close(**kwargs)
+            return
         for env in self.envs:
             env.close()

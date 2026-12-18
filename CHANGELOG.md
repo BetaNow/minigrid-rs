@@ -2,8 +2,16 @@
 
 Speedups are for a full environment step with random actions, compared with pure Python MiniGrid, on an Apple M2.
 
-## Unreleased
+## 0.2.0 (2026-12-18)
 
+Fixes for the cases the MiniGrid maintainers reported after testing 0.1.5:
+
+- Fixed: `make_vec` and `RustVectorEnv` with observation wrappers. The vector env rebuilt each observation from `image`, `direction` and `mission` instead of using what the wrapper returned: it dropped `goal_direction` (`DirectionObsWrapper`), turned the −1 of `SymbolicObsWrapper` into 255, returned mission strings instead of the missions encoded by `DictObservationSpaceWrapper`, and raised `TypeError` with `ImgObsWrapper` or `FlatObsWrapper`. When a wrapper changes the layout of the observation, `RustVectorEnv` now hands the work to a `SyncVectorEnv` over the same accelerated envs. When the layout is MiniGrid's own, it takes the values from the observation each env returns.
+- Fixed: custom objects in the agent's view. The observation was still computed in Rust when the grid held an object Rust does not know, so a `Wall` subclass the agent can see through hid the goal behind it. Such grids now compute the observation in Python too. Built-in objects with a method replaced on the instance count as custom objects.
+- Fixed: doors changed in place. Opening a door from a script (setting `is_open`) was not seen by the Rust step, and the agent stayed in front of the open door. Door states are now read before every step.
+- Fixed: methods replaced before `import minigrid_rs`. Replaced `Grid` methods were detected by comparing them with the methods found at import, so a patch made before the import went unnoticed. MiniGrid's own methods are now recognized by their source file. The same check covers the built-in object classes (`see_behind`, `can_overlap`...) and the environment (`gen_obs`, `gen_obs_grid`, `get_view_exts`, `front_pos`, `dir_vec`, `MiniGridEnv.step`). An env class with its own `gen_obs` is left as it is.
+- Tested against MiniGrid's main branch, which now includes [Farama-Foundation/Minigrid#594](https://github.com/Farama-Foundation/Minigrid/pull/594): all parity tests pass, and so do MiniGrid's own environment, wrapper and world object tests (3,503 tests) run on accelerated envs.
+- These checks cost some speed. Compared with 0.1.5 on the same machine, a single env runs 0–13% fewer steps per second (the most in envs with doors, whose state is read on every step) and `make_vec` 4–9% fewer. The full step is now 15–38× faster than Python, and `make_vec` 21–82× faster than `SyncVectorEnv` with 64 envs.
 - `bench/train_ppo.py`: a PPO training run on MiniGrid, timed with `SyncVectorEnv`, `SyncVectorEnv` + `accelerate()` or `make_vec`. On an Apple M2 with PyTorch on one CPU thread, a whole run is about 1.4× faster, the time spent in the env drops from 28–29% to 1–4%, and the three runs end with the same network weights.
 
 ## 0.1.5 (2026-12-16)

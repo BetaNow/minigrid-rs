@@ -5,7 +5,7 @@
 [![Release](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml/badge.svg)](https://github.com/BetaNow/minigrid-rs/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/BetaNow/minigrid-rs/blob/main/LICENSE)
 
-**Rust-accelerated [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 17–38× faster environment step, up to 94× with many envs at once, with byte-identical results.**
+**Rust-accelerated [MiniGrid](https://github.com/Farama-Foundation/Minigrid): a 15–38× faster environment step, up to 82× with many envs at once, with byte-identical results.**
 
 MiniGrid is a widely used collection of grid-world environments for reinforcement learning research. It is written in pure Python, and an RL agent needs millions of environment steps, so the speed of a single step matters.
 
@@ -36,14 +36,14 @@ One environment, full step (random actions, best of 3 runs of 50,000 steps):
 
 | Environment | Python (steps/s) | Rust (steps/s) | Speedup |
 |---|---:|---:|---:|
-| `MiniGrid-Empty-8x8-v0` | 17,677 | 650,896 | **36.8×** |
-| `MiniGrid-DoorKey-8x8-v0` | 15,457 | 589,974 | **38.2×** |
-| `MiniGrid-FourRooms-v0` | 12,984 | 404,626 | **31.2×** |
-| `MiniGrid-MultiRoom-N6-v0` | 13,368 | 233,345 | **17.5×** |
+| `MiniGrid-Empty-8x8-v0` | 17,061 | 647,128 | **37.9×** |
+| `MiniGrid-DoorKey-8x8-v0` | 15,597 | 545,936 | **35.0×** |
+| `MiniGrid-FourRooms-v0` | 12,918 | 385,249 | **29.8×** |
+| `MiniGrid-MultiRoom-N6-v0` | 13,605 | 208,276 | **15.3×** |
 
 *Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1.*
 
-A step takes about 1.6 µs in every environment, including a check that the grid's methods were not replaced (see [Limitations](#limitations)). What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`.
+A step takes about 1.6 µs, including the checks that keep the results identical: the grid's methods were not replaced, and the state of every door is read (see [Limitations](#limitations)). What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`.
 
 ## Many environments at once
 
@@ -61,12 +61,14 @@ obs, rewards, terminations, truncations, infos = envs.step(envs.action_space.sam
 
 | Environment | `SyncVectorEnv` | `SyncVectorEnv` + `accelerate()` | `make_vec` | Speedup |
 |---|---:|---:|---:|---:|
-| `MiniGrid-Empty-8x8-v0` | 16,637 | 381,534 | 1,558,645 | **94×** |
-| `MiniGrid-DoorKey-8x8-v0` | 14,576 | 350,442 | 1,106,913 | **76×** |
-| `MiniGrid-FourRooms-v0` | 12,171 | 276,849 | 631,172 | **52×** |
-| `MiniGrid-MultiRoom-N6-v0` | 13,068 | 187,207 | 301,466 | **23×** |
+| `MiniGrid-Empty-8x8-v0` | 16,744 | 371,881 | 1,365,997 | **82×** |
+| `MiniGrid-DoorKey-8x8-v0` | 14,591 | 326,557 | 1,023,953 | **70×** |
+| `MiniGrid-FourRooms-v0` | 12,420 | 253,408 | 577,800 | **47×** |
+| `MiniGrid-MultiRoom-N6-v0` | 13,045 | 170,540 | 278,589 | **21×** |
 
 One `step_batch` call steps every env it can and writes their observations straight into the `(n, 7, 7, 3)` batch, which removes the per-env Python call and the concatenation `SyncVectorEnv` does. The rest still goes through each env's own Python `step`, one by one: grid-changing actions, custom objects, resets, envs with extra wrappers, and envs whose class overrides `step` (BabyAI, `KeyCorridor`...). For those, `make_vec` is about as fast as `SyncVectorEnv` with `accelerate()`. Each env's Python state (`agent_pos`, `agent_dir`, `step_count`) is kept up to date.
+
+Wrappers that change the layout of the observation (`ImgObsWrapper`, `FlatObsWrapper`, `DirectionObsWrapper`, `SymbolicObsWrapper`, `DictObservationSpaceWrapper`...) leave nothing to batch in Rust. `RustVectorEnv` then hands the work to a `SyncVectorEnv` over the same envs, each still accelerated with `accelerate()`.
 
 ## In a training run
 
@@ -100,9 +102,9 @@ Over 30,000 steps, that meant around **6 million** grid `get`/`set` calls and **
 
 ## How it works
 
-1. **A numeric mirror of the grid.** `accelerate()` keeps an encoded copy of the grid (a `width × height × 3` `uint8` array: object type, color, state). It is built once per episode, in a single pass over the occupied cells, and kept in sync by hooking `Grid.set` on that grid instance. Door state changes, which don't go through `Grid.set`, only ever affect the cell in front of the agent, so that cell is refreshed on every step. The hooks are small module-level classes rather than closures, so accelerated environments can be pickled and deep-copied, and a copy of the grid (`Grid.copy()`) gets its own mirror.
+1. **A numeric mirror of the grid.** `accelerate()` keeps an encoded copy of the grid (a `width × height × 3` `uint8` array: object type, color, state). It is built once per episode, in a single pass over the occupied cells, and kept in sync by hooking `Grid.set` on that grid instance. Doors are the only built-in objects whose encoding changes without `Grid.set` (opening, closing, locking), so their state is read before every step. The hooks are small module-level classes rather than closures, so accelerated environments can be pickled and deep-copied, and a copy of the grid (`Grid.copy()`) gets its own mirror.
 2. **The view is computed in Rust** ([`src/lib.rs`](https://github.com/BetaNow/minigrid-rs/blob/main/src/lib.rs)) directly on that array: slice, rotation, visibility and encoding, reproducing the Python algorithm step by step. This takes **~0.3 µs**, against ~50 µs in Python.
-3. **The game logic of the step runs in Rust too**, in the same call as the observation: turning, moving, reaching the goal or lava, and the actions that have no effect (picking up in front of an empty cell, and so on). Steps that change the grid (picking up or dropping an object, opening a door or a box) still run the original Python code, and so does any grid that holds an object Rust does not know, such as a custom `WorldObj` subclass.
+3. **The game logic of the step runs in Rust too**, in the same call as the observation: turning, moving, reaching the goal or lava, and the actions that have no effect (picking up in front of an empty cell, and so on). Steps that change the grid (picking up or dropping an object, opening a door or a box) still run the original Python code. So does everything, observation included, when Rust might not reproduce MiniGrid's behavior: a grid that holds an object Rust does not know (a custom `WorldObj` subclass, or a built-in object with a method replaced on the instance), or a method Rust reproduces that was replaced on `Grid`, on a built-in object class or on the environment (see [Limitations](#limitations)).
 4. **Environments that override `step` keep their logic.** BabyAI, `KeyCorridor`, `DynamicObstacles` and 10 other families override `step` and call `super().step()`. `accelerate()` gives the environment a generated subclass of its own class, with the Rust step placed just above `MiniGridEnv`, so that `super().step()` reaches it.
 5. **Vector envs** run the same Rust step for all their envs in one call, and write the observations straight into the batch (see [Many environments at once](#many-environments-at-once)).
 6. **Results are returned as numpy arrays** through [PyO3](https://pyo3.rs) and [rust-numpy](https://github.com/PyO3/rust-numpy).
@@ -115,8 +117,11 @@ Speed is worthless if the results change. [`tests/test_parity.py`](https://githu
 - **Other view sizes:** the same lockstep comparison runs with 3×3, 5×5, 9×9 and 11×11 views (via `ViewSizeWrapper`), not just the default 7×7.
 - **The Python fallback:** a test fills `FourRooms` with a custom wall that the agent can walk through, which Rust cannot know about, and checks that the results still match. Another checks that moving around an empty room never needs the Python step.
 - **Vector envs:** [`tests/test_vector.py`](https://github.com/BetaNow/minigrid-rs/blob/main/tests/test_vector.py) runs `make_vec` against `SyncVectorEnv` in lockstep for every environment (4 envs, random and interaction policies) and compares every batch, the infos and every sub-env's state. It also covers batches of 1 and 64 envs, seed lists, `reset_mask`, a mix of plain and wrapped envs, and custom objects added through `call`. The BabyAI `Synth` levels are left out of this test: for some random states, MiniGrid's own level generation retries for minutes in `reset()`, with or without minigrid-rs.
-- **Custom grid accessors:** a wrapper can change what the agent sees by replacing `Grid.get`, `slice`... (a `Grid` subclass, or a method patched on the class or on one grid). Tests hide the goal in each of these ways and check that the accelerated env and `make_vec` still match the original, which means running the original Python code for those grids.
-- **Upcoming MiniGrid versions:** CI also runs the parity tests against MiniGrid's main branch. MiniGrid's pending pure Python speedup ([#594](https://github.com/Farama-Foundation/Minigrid/pull/594)) passes all of them, and MiniGrid's own environment, wrapper and grid tests pass on accelerated envs.
+- **Custom grid accessors:** a wrapper can change what the agent sees by replacing `Grid.get`, `slice`... (a `Grid` subclass, or a method patched on the class or on one grid). Tests hide the goal in each of these ways and check that the accelerated env and `make_vec` still match the original, which means running the original Python code for those grids. One test patches `Grid.get` before `minigrid_rs` is even imported.
+- **Custom objects and methods:** walls made transparent (a subclass, a method replaced on one wall or on the `Wall` class) must show the goal behind them; an env class with its own `gen_obs`, or `gen_obs_grid` patched on `MiniGridEnv`, must keep its observations.
+- **Doors changed by a script:** a door opened, closed or locked directly between two steps must be seen by the next step, in `accelerate()` and in `make_vec`.
+- **Observation wrappers in `make_vec`:** `DirectionObsWrapper`, `SymbolicObsWrapper`, `DictObservationSpaceWrapper`, `ImgObsWrapper`, `FlatObsWrapper`, `OneHotPartialObsWrapper`, `FullyObsWrapper`, `ViewSizeWrapper` and `RGBImgPartialObsWrapper` must give the same batches, spaces and infos as `SyncVectorEnv`.
+- **MiniGrid's main branch:** CI also runs the parity tests against MiniGrid's main branch, which includes MiniGrid's own pure Python speedup ([#594](https://github.com/Farama-Foundation/Minigrid/pull/594)). MiniGrid's own environment, wrapper and world object tests (3,503 tests) also pass on accelerated envs.
 - **The mirror itself is checked against the real grid** every 25 steps and at every episode end, so a desync is caught even when it is outside the agent's view.
 - **Grid copies, pickling and deep copies:** after a `Grid.copy()`, the copy can be modified without touching the original; after a `pickle` or `copy.deepcopy` round trip, both the copy and the original keep matching the reference implementation.
 - The 6 `WFC` environments are skipped when their optional dependency (`minigrid[wfc]`) is not installed.
@@ -172,8 +177,9 @@ Time a PPO training run (needs PyTorch) with each vector env:
 
 ## Limitations
 
-- `accelerate()` patches a single environment instance (its class, `gen_obs` and its grid's `set`). It assumes the environment changes its grid through `Grid.set`, which all built-in MiniGrid and BabyAI environments do. Custom code that writes to `grid.grid` directly, or changes an object's state anywhere other than the cell in front of the agent (for example opening a door from a script), would get stale observations and wrong steps.
-- Grids whose accessors were replaced (a `Grid` subclass, or `get`, `slice`, `rotate_left`, `process_vis`, `encode` patched on the class or on one grid) run the original Python code, so they are not faster. In `make_vec`, such a change is only noticed at reset or through `call`/`set_attr`.
+- `accelerate()` patches a single environment instance (its class, `gen_obs` and its grid's `set`). It assumes the environment puts objects in its grid through `Grid.set`, which all built-in MiniGrid and BabyAI environments do. Doors may change state in place; custom code that writes to `grid.grid` directly, or changes another attribute of an object in the grid (its `color`, for example), would get stale observations and wrong steps.
+- Whatever Rust might not reproduce runs the original Python code, so it is not faster: grids whose accessors were replaced (a `Grid` subclass, or `get`, `slice`, `rotate_left`, `process_vis`, `encode` patched on the class or on one grid), custom objects, built-in objects with a method replaced on the instance or on the class (`see_behind`, `can_overlap`, `can_pickup`, `can_contain`, `toggle`, `encode`), and envs with their own `gen_obs`, `gen_obs_grid`, `get_view_exts`, `front_pos`, `dir_vec` or `actions` (or with `MiniGridEnv.step` patched). Patches on `Grid` and on one grid are noticed at every step; patches on object or env classes from the next reset. In `make_vec`, a change to an env is noticed at reset or through `call`/`set_attr`.
+- An env class that defines its own `gen_obs` is left as it is by `accelerate()`.
 - `make_vec` only supports the `NEXT_STEP` autoreset mode. Change the envs between steps through `envs.call(...)` or `envs.set_attr(...)`, which resynchronize them; editing `envs.envs[i]` directly can leave the vector env with stale state.
 - `reset()` (map generation) is still Python, and is now the bottleneck in environments with short episodes.
 - `type(env.unwrapped)` is a generated subclass with the same name: `isinstance` checks still work, `type(...) is DoorKeyEnv` does not. After a move, `agent_pos` is a tuple of Python `int`s instead of numpy integers.

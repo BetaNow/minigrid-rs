@@ -9,6 +9,18 @@ import gymnasium as gym
 import numpy as np
 import pytest
 from gymnasium.error import ResetNeeded
+from minigrid.core.world_object import Door
+from minigrid.wrappers import (
+    DictObservationSpaceWrapper,
+    DirectionObsWrapper,
+    FlatObsWrapper,
+    FullyObsWrapper,
+    ImgObsWrapper,
+    OneHotPartialObsWrapper,
+    RGBImgPartialObsWrapper,
+    SymbolicObsWrapper,
+    ViewSizeWrapper,
+)
 from test_parity import ENV_IDS, HiddenGoalGrid, Portal, assert_same_agent_state, interaction_policy
 
 import minigrid_rs
@@ -177,6 +189,81 @@ def test_custom_grid_set_through_set_attr() -> None:
         vec.set_attr("grid", grids)
     assert not fast._batched.any()
     run_in_lockstep(ref, fast, 50, random_batch, np.random.default_rng(0), "hidden goals")
+
+
+def assert_same_tree(a, b) -> None:
+    """Observations of any layout: same keys, same values, same dtypes."""
+    if isinstance(a, dict):
+        assert a.keys() == b.keys()
+        for key in a:
+            assert_same_tree(a[key], b[key])
+    elif isinstance(a, np.ndarray):
+        assert isinstance(b, np.ndarray) and a.dtype == b.dtype
+        np.testing.assert_array_equal(a, b)
+    else:
+        assert a == b
+
+
+OBSERVATION_WRAPPERS = {
+    "DirectionObsWrapper": DirectionObsWrapper,
+    "SymbolicObsWrapper": SymbolicObsWrapper,
+    "DictObservationSpaceWrapper": DictObservationSpaceWrapper,
+    "ImgObsWrapper": ImgObsWrapper,
+    "FlatObsWrapper": FlatObsWrapper,
+    "OneHotPartialObsWrapper": OneHotPartialObsWrapper,
+    # same layout as MiniGrid's own observations, other values
+    "FullyObsWrapper": FullyObsWrapper,
+    "ViewSizeWrapper": lambda env: ViewSizeWrapper(env, agent_view_size=5),
+    "RGBImgPartialObsWrapper": RGBImgPartialObsWrapper,
+}
+
+
+@pytest.mark.parametrize("wrapper", OBSERVATION_WRAPPERS)
+def test_observation_wrappers(wrapper: str) -> None:
+    """Whatever a wrapper makes of the observation, the batch matches `SyncVectorEnv`."""
+    wrap = OBSERVATION_WRAPPERS[wrapper]
+    fns = [lambda: wrap(gym.make("MiniGrid-DoorKey-6x6-v0"))] * 3
+    ref, fast = gym.vector.SyncVectorEnv(fns), RustVectorEnv(fns)
+    assert fast.single_observation_space == ref.single_observation_space
+    assert fast.observation_space == ref.observation_space
+    r1, r2 = ref.reset(seed=0), fast.reset(seed=0)
+    assert_same_tree(r1[0], r2[0])
+    rng = np.random.default_rng(0)
+    for step in range(200):
+        actions = interaction_batch(ref, rng)
+        r1, r2 = ref.step(actions), fast.step(actions)
+        try:
+            assert_same_tree(r1[0], r2[0])
+            for a, b in zip(r1[1:-1], r2[1:-1]):
+                np.testing.assert_array_equal(a, b)
+            assert_same_infos(r1[-1], r2[-1])
+        except AssertionError as e:
+            raise AssertionError(f"{wrapper}, step {step}") from e
+
+
+def test_doors_opened_by_a_script() -> None:
+    """Doors opened in place between two steps are seen by the batched step."""
+    ref, fast = make_pair("MiniGrid-DoorKey-6x6-v0")
+    ref.reset(seed=0)
+    fast.reset(seed=0)
+    for vec in (ref, fast):
+        doors = []
+        for env in vec.envs:
+            grid = env.unwrapped.grid
+            k = next(k for k, obj in enumerate(grid.grid) if isinstance(obj, Door))
+            doors.append((k % grid.width, k // grid.width))
+        # stand just left of each door, facing it, then open the doors in place
+        vec.set_attr("agent_pos", [(x - 1, y) for x, y in doors])
+        vec.set_attr("agent_dir", [0] * NUM_ENVS)
+        for env, (x, y) in zip(vec.envs, doors):
+            env.unwrapped.grid.get(x, y).is_open = True
+    assert fast._batched.all()
+    forward = np.full(NUM_ENVS, 2)
+    r1, r2 = ref.step(forward), fast.step(forward)
+    assert_same_batch(r1, r2)
+    for env1, env2 in zip(ref.envs, fast.envs):
+        assert_same_agent_state(env1, env2)
+        assert env2.unwrapped.grid.get(*env2.unwrapped.agent_pos).type == "door"
 
 
 def test_step_before_reset_raises() -> None:
