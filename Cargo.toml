@@ -1,6 +1,6 @@
 [package]
 name = "minigrid_rs"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Rust core of minigrid-rs, a faster MiniGrid for Python"

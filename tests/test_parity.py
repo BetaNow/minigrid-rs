@@ -9,6 +9,8 @@ pickling and deep copies, which must keep both versions in lockstep.
 import copy
 import importlib.metadata
 import pickle
+import subprocess
+import sys
 
 import gymnasium as gym
 import minigrid  # noqa: F401  (registers the environments)
@@ -16,7 +18,8 @@ import numpy as np
 import pytest
 from minigrid.core.constants import OBJECT_TO_IDX
 from minigrid.core.grid import Grid
-from minigrid.core.world_object import Goal, Wall
+from minigrid.core.world_object import Door, Goal, Wall
+from minigrid.envs import EmptyEnv
 from minigrid.minigrid_env import MiniGridEnv
 from minigrid.wrappers import ViewSizeWrapper
 
@@ -184,20 +187,23 @@ def test_other_view_sizes(env_id: str, view_size: int) -> None:
 def test_fast_step_is_used(monkeypatch) -> None:
     """Moving around an empty room never needs the Python step."""
     ref, fast = make_pair("MiniGrid-Empty-8x8-v0")
-    python_steps = []
-    original_step = MiniGridEnv.step
+    # Patching `MiniGridEnv.step` would turn Rust off (a replaced method is
+    # respected), so count the steps Rust completes instead.
+    rust_steps = []
+    original = minigrid_rs.step_and_observe
 
-    def counting_step(self, action):
-        python_steps.append(self is fast.unwrapped)
-        return original_step(self, action)
+    def counting_step_and_observe(*args):
+        result = original(*args)
+        rust_steps.append(result is not None)
+        return result
 
-    monkeypatch.setattr(MiniGridEnv, "step", counting_step)
+    monkeypatch.setattr(minigrid_rs, "step_and_observe", counting_step_and_observe)
     ref.reset(seed=0)
     fast.reset(seed=0)
     rng = np.random.default_rng(0)
     # every action is handled in Rust here: there is nothing to pick up or toggle
     run_in_lockstep(ref, fast, 2_000, random_policy, rng, "Empty")
-    assert python_steps and not any(python_steps)
+    assert len(rust_steps) == 2_000 and all(rust_steps)
 
 
 class Portal(Wall):
@@ -318,6 +324,144 @@ def test_custom_grid_accessors_are_respected(patch: str, monkeypatch) -> None:
             raise AssertionError(f"{patch}, step {step}, action {action}") from e
     grid = fast.unwrapped.grid
     assert isinstance(grid.grid[3 * grid.width + 3], Goal)  # hidden, but still there
+
+
+class GlassWall(Wall):
+    """A custom object: a wall the agent can see through."""
+
+    def see_behind(self) -> bool:
+        return True
+
+
+def glass_wall_on_instance() -> Wall:
+    wall = Wall()
+    wall.see_behind = lambda: True
+    return wall
+
+
+@pytest.mark.parametrize("patch", ["subclass", "instance", "class"])
+def test_transparent_walls_are_respected(patch: str, monkeypatch) -> None:
+    """A wall made transparent shows the goal behind it, as in Python."""
+    ref, fast = make_pair("MiniGrid-Empty-5x5-v0")
+    ref.reset(seed=0)
+    fast.reset(seed=0)
+    if patch == "class":
+        monkeypatch.setattr(Wall, "see_behind", lambda self: True)
+    make_wall = {"subclass": GlassWall, "instance": glass_wall_on_instance, "class": Wall}[patch]
+    for env in (ref, fast):
+        env.unwrapped.see_through_walls = False  # True in the Empty envs
+        for j in range(1, 4):  # a wall between the agent at (1, 1) and the goal at (3, 3)
+            env.unwrapped.grid.set(2, j, make_wall())
+    if patch == "class":  # a patched class is seen when the next grid is attached
+        fast.unwrapped.grid = fast.unwrapped.grid.copy()
+        ref.unwrapped.grid = ref.unwrapped.grid.copy()
+    for step, action in enumerate([RIGHT] * 4):
+        r1, r2 = ref.step(action), fast.step(action)
+        try:
+            assert_same_obs(r1[0], r2[0])
+        except AssertionError as e:
+            raise AssertionError(f"{patch}, step {step}") from e
+    assert OBJECT_TO_IDX["goal"] in r1[0]["image"][:, :, 0]  # seen through the wall
+
+
+@pytest.mark.parametrize("door_state", ["open", "closed", "locked"])
+def test_door_changed_by_a_script(door_state: str) -> None:
+    """A door opened, closed or locked in place (not through `step`) is seen at once."""
+    ref, fast = make_pair("MiniGrid-DoorKey-6x6-v0")
+    for seed in range(5):
+        ref.reset(seed=seed)
+        fast.reset(seed=seed)
+        for env in (ref, fast):
+            base = env.unwrapped
+            grid = base.grid
+            k = next(k for k, obj in enumerate(grid.grid) if isinstance(obj, Door))
+            x, y = k % grid.width, k // grid.width
+            # stand just left of the door, facing it
+            base.agent_pos, base.agent_dir = (x - 1, y), 0
+            door = grid.get(x, y)
+            door.is_open = door_state == "open"
+            door.is_locked = door_state == "locked"
+        for action in [FORWARD, FORWARD, LEFT, LEFT, FORWARD]:
+            r1, r2 = ref.step(action), fast.step(action)
+            assert_same_obs(r1[0], r2[0])
+            assert r1[1:4] == r2[1:4]
+            assert_same_agent_state(ref, fast)
+            assert_mirror_in_sync(fast)
+
+
+GRID_PATCHED_BEFORE_IMPORT = """
+import gymnasium as gym
+import minigrid
+import numpy as np
+from minigrid.core.grid import Grid
+from minigrid.core.world_object import Goal
+
+original_get = Grid.get
+
+def get_without_goals(grid, i, j):
+    cell = original_get(grid, i, j)
+    return None if isinstance(cell, Goal) else cell
+
+Grid.get = get_without_goals
+
+import minigrid_rs  # imported after the patch
+
+ref, fast = gym.make("MiniGrid-Empty-5x5-v0"), gym.make("MiniGrid-Empty-5x5-v0")
+minigrid_rs.accelerate(fast)
+ref.reset(seed=0)
+fast.reset(seed=0)
+for action in [1, 1, 1, 1, 2, 2, 1, 2, 2]:
+    o1, o2 = ref.step(action)[0], fast.step(action)[0]
+    assert np.array_equal(o1["image"], o2["image"])
+    assert 8 not in o2["image"][:, :, 0]  # OBJECT_TO_IDX["goal"]
+print("ok")
+"""
+
+
+def test_grid_patched_before_import() -> None:
+    """A `Grid.get` replaced before `minigrid_rs` is imported is respected too."""
+    result = subprocess.run(
+        [sys.executable, "-c", GRID_PATCHED_BEFORE_IMPORT], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+class EmptyWithPosition(EmptyEnv):
+    """An env with its own `gen_obs`: an extra key in the observation."""
+
+    def gen_obs(self):
+        obs = super().gen_obs()
+        obs["position"] = tuple(self.agent_pos)
+        return obs
+
+
+def test_env_with_its_own_gen_obs_is_left_alone() -> None:
+    ref, fast = EmptyWithPosition(size=6), EmptyWithPosition(size=6)
+    accelerate(fast)
+    assert "gen_obs" not in fast.__dict__
+    assert_same_obs(ref.reset(seed=0)[0], fast.reset(seed=0)[0])
+    for action in [FORWARD, RIGHT, FORWARD, FORWARD]:
+        r1, r2 = ref.step(action), fast.step(action)
+        assert_same_obs(r1[0], r2[0])
+        assert r1[0]["position"] == r2[0]["position"]
+
+
+def test_env_method_patched_after_accelerate(monkeypatch) -> None:
+    """Patching `gen_obs_grid` on the class takes effect from the next reset."""
+    ref, fast = make_pair("MiniGrid-Empty-5x5-v0")
+    original = MiniGridEnv.gen_obs_grid
+
+    def blind_gen_obs_grid(self, agent_view_size=None):
+        grid, vis_mask = original(self, agent_view_size)
+        return grid, np.zeros_like(vis_mask)  # the agent sees nothing
+
+    monkeypatch.setattr(MiniGridEnv, "gen_obs_grid", blind_gen_obs_grid)
+    assert_same_obs(ref.reset(seed=0)[0], fast.reset(seed=0)[0])
+    for action in [FORWARD, RIGHT, FORWARD]:
+        r1, r2 = ref.step(action), fast.step(action)
+        assert_same_obs(r1[0], r2[0])
+        assert not r2[0]["image"].any()
 
 
 def test_accelerated_env_keeps_its_class() -> None:
