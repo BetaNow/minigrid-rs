@@ -45,7 +45,7 @@ from minigrid.core.grid import Grid
 from minigrid.core.world_object import Ball, Box, Door, Floor, Goal, Key, Lava, Wall
 from minigrid.minigrid_env import MiniGridEnv
 
-from ._core import __version__, gen_obs_image, step_and_observe
+from ._core import __version__, encode_grid, gen_obs_image, step_and_observe
 
 __all__ = ["RustVectorEnv", "__version__", "accelerate", "gen_obs_image", "make_vec"]
 
@@ -204,38 +204,11 @@ def _encode_grid(grid) -> tuple[np.ndarray, bool, dict]:
     """Same result as `grid.encode()`, plus whether the grid holds custom
     objects, and its doors.
 
-    `Grid.encode` writes every cell into numpy one value at a time, empty
-    cells included. Here only occupied cells are encoded, in one pass, and
-    numpy is written once. This runs at every reset.
+    `Grid.encode` calls Python for every cell and writes numpy one value at a
+    time. Rust does it in one pass (see `encode_grid` in src/lib.rs), with
+    the same rule for custom objects as `_is_custom`. This runs at every reset.
     """
-    width, height = grid.width, grid.height
-    flat = np.empty((height * width, 3), dtype=np.uint8)
-    flat[:] = _EMPTY
-    cells, codes = [], []
-    custom = False
-    doors = {}
-    expected_attrs, methods = _OBJECT_ATTRS, _OBJECT_METHODS
-    for k, obj in enumerate(grid.grid):
-        if obj is not None:
-            cells.append(k)
-            code = obj.encode()
-            codes.append(code)
-            # `_is_custom`, inlined: this loop runs over every object at every reset.
-            kind = type(obj)
-            expected = expected_attrs.get(kind)
-            if expected is None:
-                custom = True
-            else:
-                attrs = obj.__dict__
-                if len(attrs) > expected and not methods.isdisjoint(attrs):
-                    custom = True
-                elif kind is Door:
-                    doors[k % width, k // width] = [obj, code[2]]
-    if cells:
-        flat[cells] = codes
-    # `grid.grid` is indexed [j * width + i]; the mirror is indexed [i, j].
-    enc = np.ascontiguousarray(flat.reshape(height, width, 3).transpose(1, 0, 2))
-    return enc, custom, doors
+    return encode_grid(grid.grid, grid.width, grid.height, _OBJECT_ATTRS, _OBJECT_METHODS, Door)
 
 
 class _SyncedSet:
@@ -300,6 +273,13 @@ class _RustObservation:
 
     def _attach(self, grid) -> None:
         """Build the mirror of a new grid and keep it in sync through `Grid.set`."""
+        # Give the previous grid its own `set` back. The hook and the grid point
+        # to each other: without this, every finished episode leaves a grid that
+        # only the garbage collector can free. If that grid is used again, it is
+        # attached again, with a new mirror.
+        previous = self.grid
+        if previous is not None and previous.__dict__.get("set") is self.sync:
+            del previous.set
         self.grid = grid
         self.enc, custom, doors = _encode_grid(grid)
         self.sync = _SyncedSet(grid, self.enc, custom, doors)

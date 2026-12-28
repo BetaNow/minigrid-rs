@@ -11,8 +11,10 @@ use numpy::{
     IntoPyArray, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
     PyReadwriteArray1, PyReadwriteArray2, PyReadwriteArray4, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyIndexError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
 
 type Cell = [u8; 3];
 
@@ -266,6 +268,109 @@ fn to_numpy<'py>(py: Python<'py>, v: usize, out: Vec<u8>) -> PyResult<Bound<'py,
     Ok(arr.into_pyarray(py))
 }
 
+/// Reads an encoding returned by `WorldObj.encode()`.
+fn read_code(code: &Bound<'_, PyAny>) -> PyResult<Cell> {
+    Ok([
+        code.get_item(0)?.extract()?,
+        code.get_item(1)?.extract()?,
+        code.get_item(2)?.extract()?,
+    ])
+}
+
+/// Builds the numeric mirror of a grid, in one pass over `Grid.grid`.
+///
+/// `cells` is indexed `[j * width + i]`; the mirror is indexed `[i, j]`.
+/// `builtins` maps each built-in object class to the number of attributes of
+/// a fresh instance, and `methods` holds the names of the methods Rust
+/// reproduces: an object of another class, or with one of these names among
+/// its own attributes, is custom.
+///
+/// Returns the mirror, whether the grid holds custom objects, and its doors
+/// as `{(i, j): [door, state]}`.
+///
+/// Every encoding comes from the object's own `encode()`. For the built-in
+/// objects other than doors it only depends on `type` and `color`, so it is
+/// called once per pair: a grid is mostly made of identical walls.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn encode_grid<'py>(
+    py: Python<'py>,
+    cells: &Bound<'py, PyAny>,
+    width: usize,
+    height: usize,
+    builtins: &Bound<'py, PyDict>,
+    methods: &Bound<'py, PyAny>,
+    door_class: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyArray3<u8>>, bool, Bound<'py, PyDict>)> {
+    let mut classes = Vec::with_capacity(builtins.len());
+    for (class, attrs) in builtins.iter() {
+        let is_door = class.is(door_class);
+        classes.push((class, attrs.extract::<usize>()?, is_door));
+    }
+    let mut out = EMPTY.repeat(width * height);
+    let doors = PyDict::new(py);
+    let mut custom = false;
+    // (class, type, color, encoding) of the objects met so far. The values are
+    // compared by identity; owning them keeps an address from being reused.
+    let mut seen: Vec<(usize, Bound<'py, PyAny>, Bound<'py, PyAny>, Cell)> = Vec::new();
+
+    for (k, obj) in cells.try_iter()?.enumerate() {
+        let obj = obj?;
+        if obj.is_none() {
+            continue;
+        }
+        if k >= width * height {
+            return Err(PyIndexError::new_err("the grid has more cells than width * height"));
+        }
+        let (i, j) = (k % width, k / width);
+        let encode = || read_code(&obj.call_method0(intern!(py, "encode"))?);
+
+        let class = obj.get_type();
+        let code = 'code: {
+            let Some(c) = classes.iter().position(|(known, _, _)| known.is(&class)) else {
+                custom = true;
+                break 'code encode()?;
+            };
+            let (_, expected, is_door) = classes[c];
+            let attrs = obj.getattr(intern!(py, "__dict__"))?.cast_into::<PyDict>()?;
+            if attrs.len() > expected
+                && !methods
+                    .call_method1(intern!(py, "isdisjoint"), (&attrs,))?
+                    .extract::<bool>()?
+            {
+                custom = true;
+                break 'code encode()?;
+            }
+            if is_door {
+                let code = encode()?;
+                let entry = PyList::new(py, [obj.clone(), code[2].into_pyobject(py)?.into_any()])?;
+                doors.set_item((i, j), entry)?;
+                break 'code code;
+            }
+            let kind = attrs.get_item(intern!(py, "type"))?;
+            let color = attrs.get_item(intern!(py, "color"))?;
+            let (Some(kind), Some(color)) = (kind, color) else {
+                break 'code encode()?;
+            };
+            let known = seen
+                .iter()
+                .find(|(c2, kind2, color2, _)| *c2 == c && kind2.is(&kind) && color2.is(&color));
+            if let Some(entry) = known {
+                break 'code entry.3;
+            }
+            let code = encode()?;
+            seen.push((c, kind, color, code));
+            code
+        };
+        let o = (i * height + j) * 3;
+        out[o..o + 3].copy_from_slice(&code);
+    }
+
+    let mirror = Array3::from_shape_vec((width, height, 3), out)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((mirror.into_pyarray(py), custom, doors))
+}
+
 /// The agent's observation, callable from Python.
 #[pyfunction]
 #[pyo3(signature = (grid, agent_x, agent_y, agent_dir, view_size, see_through_walls, carried=None))]
@@ -420,6 +525,7 @@ fn step_batch<'py>(
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(encode_grid, m)?)?;
     m.add_function(wrap_pyfunction!(gen_obs_image, m)?)?;
     m.add_function(wrap_pyfunction!(step_and_observe, m)?)?;
     m.add_function(wrap_pyfunction!(step_batch, m)?)?;
