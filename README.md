@@ -41,7 +41,7 @@ One environment, full step (random actions, best of 3 runs of 50,000 steps):
 | `MiniGrid-FourRooms-v0` | 12,918 | 385,249 | **29.8×** |
 | `MiniGrid-MultiRoom-N6-v0` | 13,605 | 208,276 | **15.3×** |
 
-*Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1.*
+*Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1. Speeds on this page were measured with minigrid-rs 0.2.0, unless noted; 0.2.1 resets 1.2–2× faster (see the [changelog](https://github.com/BetaNow/minigrid-rs/blob/main/CHANGELOG.md)).*
 
 A step takes about 1.6 µs, including the checks that keep the results identical: the grid's methods were not replaced, and the state of every door is read (see [Limitations](#limitations)). What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`.
 

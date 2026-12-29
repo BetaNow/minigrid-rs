@@ -2,7 +2,7 @@
 
 Speedups are for a full environment step with random actions, compared with pure Python MiniGrid, on an Apple M2.
 
-## Unreleased
+## 0.2.1 (2026-12-29)
 
 - `reset()` is 1.2–2× faster than in 0.2.0. The numeric mirror of each new grid is now built in Rust, in 2–8 µs. Encodings still come from each object's own `encode()`, called once for all the built-in objects of the same type and color. `MultiRoom` gains the least, because generating its map in Python takes most of the reset.
 - Fixed: the grid of a finished episode stayed in memory until Python's garbage collector ran, because the grid and its `set` hook pointed to each other. It is now freed at the next reset.
