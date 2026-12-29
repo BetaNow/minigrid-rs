@@ -41,7 +41,7 @@ One environment, full step (random actions, best of 3 runs of 50,000 steps):
 | `MiniGrid-FourRooms-v0` | 12,918 | 385,249 | **29.8×** |
 | `MiniGrid-MultiRoom-N6-v0` | 13,605 | 208,276 | **15.3×** |
 
-*Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1.*
+*Apple M2, Python 3.15.2, MiniGrid 3.3.0, Gymnasium 1.4.0, Rust 1.100.1. Speeds on this page were measured with minigrid-rs 0.2.0, unless noted; 0.2.1 resets 1.2–2× faster (see the [changelog](https://github.com/BetaNow/minigrid-rs/blob/main/CHANGELOG.md)).*
 
 A step takes about 1.6 µs, including the checks that keep the results identical: the grid's methods were not replaced, and the state of every door is read (see [Limitations](#limitations)). What is left is mostly `reset()`, where each new episode generates a new map in Python: 40% of the time in `FourRooms` and 67% in `MultiRoom-N6`, against 6–8% in `Empty` and `DoorKey`.
 
@@ -102,7 +102,7 @@ Over 30,000 steps, that meant around **6 million** grid `get`/`set` calls and **
 
 ## How it works
 
-1. **A numeric mirror of the grid.** `accelerate()` keeps an encoded copy of the grid (a `width × height × 3` `uint8` array: object type, color, state). It is built once per episode, in a single pass over the occupied cells, and kept in sync by hooking `Grid.set` on that grid instance. Doors are the only built-in objects whose encoding changes without `Grid.set` (opening, closing, locking), so their state is read before every step. The hooks are small module-level classes rather than closures, so accelerated environments can be pickled and deep-copied, and a copy of the grid (`Grid.copy()`) gets its own mirror.
+1. **A numeric mirror of the grid.** `accelerate()` keeps an encoded copy of the grid (a `width × height × 3` `uint8` array: object type, color, state). It is built in Rust once per episode, in a single pass over the grid, and kept in sync by hooking `Grid.set` on that grid instance. Doors are the only built-in objects whose encoding changes without `Grid.set` (opening, closing, locking), so their state is read before every step. The hooks are small module-level classes rather than closures, so accelerated environments can be pickled and deep-copied, and a copy of the grid (`Grid.copy()`) gets its own mirror.
 2. **The view is computed in Rust** ([`src/lib.rs`](https://github.com/BetaNow/minigrid-rs/blob/main/src/lib.rs)) directly on that array: slice, rotation, visibility and encoding, reproducing the Python algorithm step by step. This takes **~0.3 µs**, against ~50 µs in Python.
 3. **The game logic of the step runs in Rust too**, in the same call as the observation: turning, moving, reaching the goal or lava, and the actions that have no effect (picking up in front of an empty cell, and so on). Steps that change the grid (picking up or dropping an object, opening a door or a box) still run the original Python code. So does everything, observation included, when Rust might not reproduce MiniGrid's behavior: a grid that holds an object Rust does not know (a custom `WorldObj` subclass, or a built-in object with a method replaced on the instance), or a method Rust reproduces that was replaced on `Grid`, on a built-in object class or on the environment (see [Limitations](#limitations)).
 4. **Environments that override `step` keep their logic.** BabyAI, `KeyCorridor`, `DynamicObstacles` and 10 other families override `step` and call `super().step()`. `accelerate()` gives the environment a generated subclass of its own class, with the Rust step placed just above `MiniGridEnv`, so that `super().step()` reaches it.
@@ -189,7 +189,7 @@ Time a PPO training run (needs PyTorch) with each vector env:
 - [x] Targeted parity tests for rare events (unlocking doors, boxes, carrying objects).
 - [x] BabyAI environments, pickling and grid copies.
 - [x] Move the game logic of `step` to Rust.
-- [x] Faster `reset()`: build the grid mirror in one pass.
+- [x] Faster `reset()`: build the grid mirror in one pass, in Rust.
 - [ ] Faster map generation in `reset()` (each environment's own Python code).
 - [x] Batched / vectorized environments running many grids at once.
 - [x] Publish wheels on PyPI.

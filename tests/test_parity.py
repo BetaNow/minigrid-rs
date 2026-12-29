@@ -7,18 +7,20 @@ pickling and deep copies, which must keep both versions in lockstep.
 """
 
 import copy
+import gc
 import importlib.metadata
 import pickle
 import subprocess
 import sys
+import weakref
 
 import gymnasium as gym
 import minigrid  # noqa: F401  (registers the environments)
 import numpy as np
 import pytest
-from minigrid.core.constants import OBJECT_TO_IDX
+from minigrid.core.constants import COLOR_NAMES, OBJECT_TO_IDX
 from minigrid.core.grid import Grid
-from minigrid.core.world_object import Door, Goal, Wall
+from minigrid.core.world_object import Ball, Box, Door, Floor, Goal, Key, Lava, Wall
 from minigrid.envs import EmptyEnv
 from minigrid.minigrid_env import MiniGridEnv
 from minigrid.wrappers import ViewSizeWrapper
@@ -324,6 +326,92 @@ def test_custom_grid_accessors_are_respected(patch: str, monkeypatch) -> None:
             raise AssertionError(f"{patch}, step {step}, action {action}") from e
     grid = fast.unwrapped.grid
     assert isinstance(grid.grid[3 * grid.width + 3], Goal)  # hidden, but still there
+
+
+def grid_with_everything() -> Grid:
+    """Every built-in object in every color, and doors in every state; not square."""
+    objects = [Goal(), Lava()]
+    for color in COLOR_NAMES:
+        objects += [cls(color) for cls in (Wall, Floor, Key, Ball, Box)]
+        objects += [Door(color), Door(color, is_open=True), Door(color, is_locked=True)]
+    grid = Grid(7, 11)
+    for k, obj in enumerate(objects):
+        grid.set(k % 7, k // 7, obj)
+    return grid
+
+
+def test_mirror_matches_grid_encode() -> None:
+    grid = grid_with_everything()
+    enc, custom, doors = minigrid_rs._encode_grid(grid)
+    assert enc.dtype == np.uint8 and enc.flags.c_contiguous and enc.flags.writeable
+    np.testing.assert_array_equal(enc, grid.encode())
+    assert not custom
+    expected = {
+        (i, j): grid.get(i, j)
+        for i in range(grid.width)
+        for j in range(grid.height)
+        if isinstance(grid.get(i, j), Door)
+    }
+    assert doors.keys() == expected.keys()
+    for pos, (door, state) in doors.items():
+        assert door is expected[pos]
+        assert state == door.encode()[2]
+
+
+def purple_encode() -> tuple[int, int, int]:
+    return (OBJECT_TO_IDX["wall"], 3, 0)
+
+
+@pytest.mark.parametrize("patch", ["subclass", "instance"])
+def test_mirror_uses_each_custom_object_own_encode(patch: str) -> None:
+    """A custom object next to identical-looking built-in ones keeps its own encoding."""
+    grid = Grid(4, 3)
+    grid.horz_wall(0, 0)
+    wall = Portal() if patch == "subclass" else Wall()
+    wall.encode = purple_encode
+    grid.set(2, 0, wall)
+    enc, custom, _ = minigrid_rs._encode_grid(grid)
+    assert custom
+    np.testing.assert_array_equal(enc, grid.encode())
+    assert tuple(enc[2, 0]) == purple_encode()
+
+
+def test_mirror_follows_changed_attributes() -> None:
+    """The encoding is only reused between objects of the same type and color."""
+    grid = Grid(4, 3)
+    grid.horz_wall(0, 0)
+    grid.get(1, 0).color = "red"
+    grid.get(3, 0).type = "ball"
+    enc, _, _ = minigrid_rs._encode_grid(grid)
+    np.testing.assert_array_equal(enc, grid.encode())
+
+
+def test_finished_episodes_free_their_grid() -> None:
+    """A reset frees the previous grid at once, without the garbage collector."""
+    _, fast = make_pair("MiniGrid-DoorKey-6x6-v0")
+    fast.reset(seed=0)
+    previous = weakref.ref(fast.unwrapped.grid)
+    gc.disable()
+    try:
+        fast.reset(seed=1)
+        assert previous() is None
+    finally:
+        gc.enable()
+
+
+def test_previous_grid_can_be_used_again() -> None:
+    """A grid kept from an earlier episode, modified, then put back in the env."""
+    ref, fast = make_pair("MiniGrid-DoorKey-6x6-v0")
+    kept = []
+    for env in (ref, fast):
+        env.reset(seed=0)
+        kept.append(env.unwrapped.grid)
+        env.reset(seed=1)
+        kept[-1].set(1, 1, None)
+        kept[-1].set(2, 1, Ball("blue"))
+        env.unwrapped.grid = kept[-1]
+        env.unwrapped.agent_pos, env.unwrapped.agent_dir = (1, 1), 0
+    run_in_lockstep(ref, fast, 200, interaction_policy, np.random.default_rng(0), "previous grid")
 
 
 class GlassWall(Wall):
