@@ -1,0 +1,39 @@
+# Run the parity tests every week, without waiting for a push: a new release of
+# MiniGrid, Gymnasium or numpy, or a change on MiniGrid's main branch, can break
+# minigrid-rs while its own code stays the same.
+#
+# Separate from release.yml, so that it never builds or publishes a package.
+name: Weekly parity tests
+
+on:
+  schedule:
+    - cron: "17 5 * * 1" # Mondays, 05:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Parity tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: latest MiniGrid release
+            minigrid: "minigrid"
+          - name: MiniGrid main branch
+            minigrid: "minigrid @ git+https://github.com/Farama-Foundation/Minigrid.git@main"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15"
+      - name: Build and install
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install maturin pytest "${{ matrix.minigrid }}"
+          .venv/bin/maturin develop --release
+      - name: Run parity tests
+        run: .venv/bin/python -m pytest tests/ -q

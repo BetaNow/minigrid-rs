@@ -122,6 +122,7 @@ Speed is worthless if the results change. [`tests/test_parity.py`](https://githu
 - **Doors changed by a script:** a door opened, closed or locked directly between two steps must be seen by the next step, in `accelerate()` and in `make_vec`.
 - **Observation wrappers in `make_vec`:** `DirectionObsWrapper`, `SymbolicObsWrapper`, `DictObservationSpaceWrapper`, `ImgObsWrapper`, `FlatObsWrapper`, `OneHotPartialObsWrapper`, `FullyObsWrapper`, `ViewSizeWrapper` and `RGBImgPartialObsWrapper` must give the same batches, spaces and infos as `SyncVectorEnv`.
 - **MiniGrid's main branch:** CI also runs the parity tests against MiniGrid's main branch, which includes MiniGrid's own pure Python speedup ([#594](https://github.com/Farama-Foundation/Minigrid/pull/594)). MiniGrid's own environment, wrapper and world object tests (3,503 tests) also pass on accelerated envs.
+- **Every supported version:** CI runs the tests on Python 3.11 to 3.15 with the latest MiniGrid, and on MiniGrid 3.0.0. A weekly run catches changes in MiniGrid, Gymnasium or numpy. Two wrappers are skipped before MiniGrid 3.2, where they were broken with or without minigrid-rs (`DirectionObsWrapper` ignored the seed, `SymbolicObsWrapper` made `SyncVectorEnv` raise).
 - **The mirror itself is checked against the real grid** every 25 steps and at every episode end, so a desync is caught even when it is outside the agent's view.
 - **Grid copies, pickling and deep copies:** after a `Grid.copy()`, the copy can be modified without touching the original; after a `pickle` or `copy.deepcopy` round trip, both the copy and the original keep matching the reference implementation.
 - The 6 `WFC` environments are skipped when their optional dependency (`minigrid[wfc]`) is not installed.
@@ -132,7 +133,7 @@ Speed is worthless if the results change. [`tests/test_parity.py`](https://githu
 pip install minigrid-rs
 ```
 
-Prebuilt wheels are available for Python ≥ 3.11 on Linux (x86_64, aarch64, glibc and musl), macOS (Intel and Apple Silicon) and Windows (x64). No Rust toolchain needed. `make_vec` needs minigrid-rs 0.1.4 or later.
+Prebuilt wheels are available for Python ≥ 3.11 on Linux (x86_64, aarch64, glibc and musl), macOS (Intel and Apple Silicon) and Windows (x64). No Rust toolchain needed. Works with MiniGrid 3.0 and later: the parity tests pass on 3.0, 3.1, 3.2, 3.3 and MiniGrid's main branch. `make_vec` needs minigrid-rs 0.1.4 or later.
 
 ## API
 

@@ -223,6 +223,13 @@ def test_observation_wrappers(wrapper: str) -> None:
     """Whatever a wrapper makes of the observation, the batch matches `SyncVectorEnv`."""
     wrap = OBSERVATION_WRAPPERS[wrapper]
     fns = [lambda: wrap(gym.make("MiniGrid-DoorKey-6x6-v0"))] * 3
+    # Two wrappers were broken before MiniGrid 3.2, with or without minigrid-rs,
+    # which leaves no reference to compare with.
+    space = fns[0]().observation_space
+    if wrapper == "DirectionObsWrapper" and "goal_direction" not in space.spaces:
+        pytest.skip("this MiniGrid drops the seed given to DirectionObsWrapper.reset")
+    if wrapper == "SymbolicObsWrapper" and space["image"].dtype == np.uint8:
+        pytest.skip("this MiniGrid declares uint8 symbolic images but returns int64: SyncVectorEnv raises")
     ref, fast = gym.vector.SyncVectorEnv(fns), RustVectorEnv(fns)
     assert fast.single_observation_space == ref.single_observation_space
     assert fast.observation_space == ref.observation_space
